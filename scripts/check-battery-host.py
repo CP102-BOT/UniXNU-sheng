@@ -50,6 +50,7 @@ if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'battmgr-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+                    *(['-Dweak_import=weak'] if sys.platform.startswith('linux') else []),
                     str(PACKAGE / 'tests/battmgr_host.c'), str(PACKAGE / 'ShengBattmgr.c'), '-o', str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
 print(f'{out} (+ {len(REQUIRED_BATTERY_TOKENS)} ShengBattery.cpp contract checks)')

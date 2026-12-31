@@ -150,7 +150,7 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t lastCtFccMa = 0xffffffffu;
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
-    bool cableKnown = false, usbDisconnected = false;
+    bool cableKnown = false;
     uint32_t cableGeneration = 0;
     IOTimerEventSource *authTimer = nullptr;
     uint32_t sdpLimit = 0;
@@ -193,30 +193,24 @@ class ShengBattery : public IOPMPowerSource {
     }
 #endif
 
-    bool observeCable() {
+    bool observeCable(bool refreshed = false) {
         uint32_t generation = 0, status = 0;
-        if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
-        const uint64_t now = chargeNowMs();
-        const int pmic_online = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0;
-        const int ucsi_connected = ((status >> 19) & 1) != 0;
-        if (!cableKnown || generation != cableGeneration) {
-            cableKnown = true; cableGeneration = generation;
-            const bool dpCurrentlyActive = (&sheng_dp_is_active && sheng_dp_is_active());
-            if ((!pmic_online && !ucsi_connected) || (!dpCurrentlyActive && !auth.adapter_verified)) {
-                usbDisconnected = false;
-                sheng_charge_auth_reconnect(&auth, now);
-                authTimer->cancelTimeout();
-            }
-            sheng_battmgr_refresh(&bm, 0);
+        const bool known = qcom_ucsi_connection && qcom_ucsi_connection(&generation, &status);
+        const bool changed = known && (!cableKnown || generation != cableGeneration);
+        if (!known) cableKnown = false;
+        if (known) scheduleDpRoleSwap(generation, status);
+        if (sheng_battmgr_connector(&bm, known ? status : 0, changed)) {
+            cableKnown = known;
+            cableGeneration = generation;
+            sheng_charge_auth_reconnect(&auth, chargeNowMs());
+            authTimer->cancelTimeout();
+            return false;  // wait for a complete sample from the new cable
         }
-        const int connected = (ucsi_connected || pmic_online) && !usbDisconnected;
-        const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        int pmic_pd = 0;
-        if (((bm.valid >> BmUsbAdapter) & 1u) && bm.value[BmUsbAdapter] >= 6 && bm.value[BmUsbAdapter] <= 8) pmic_pd = bm.value[BmUsbAdapter];
-        else if (((bm.valid >> BmRealType) & 1u) && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8) pmic_pd = bm.value[BmRealType];
-        else if (((bm.valid >> BmUsbType) & 1u) && bm.value[BmUsbType] >= 6 && bm.value[BmUsbType] <= 8) pmic_pd = bm.value[BmUsbType];
-        sheng_charge_auth_observe(&auth, connected, pmic_pd ? pmic_pd : (pd_sink ? 6 : 5), now);
-        scheduleDpRoleSwap(generation, status);
+        if (!refreshed) return true;
+        // A wall charger can have no UCSI connection bit. Require live PMIC power,
+        // and separate ordinary charging from the PD-only authentication protocol.
+        const bool online = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] > 0 && !bm.ucsi_source;
+        sheng_charge_auth_observe(&auth, online, sheng_battmgr_port(&bm), chargeNowMs());
         return true;
     }
 
@@ -360,12 +354,6 @@ class ShengBattery : public IOPMPowerSource {
         }
         IOSimpleLockUnlock(self->ringLock);
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
-    }
-
-    bool ucsiExplicitlyDisconnected() {
-        uint32_t generation = 0, status = 0;
-        if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
-        return ((status >> 19) & 1u) == 0;
     }
 
     static void acDebounceAction(OSObject *owner, IOTimerEventSource *) {
@@ -604,7 +592,7 @@ class ShengBattery : public IOPMPowerSource {
                                        ? chargeThermal.virtual_mc : THERMAL_NONE;
             limit = sheng_battery_thermal_bypass_step_v2(
                 &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
+                (s.external_known && s.external) ? 1 : 0, s.present && s.charge_known ? s.percent : -1,
                 maxSocMc, battTempMc, virtSkinMc, chargeNowMs());
         } else {
             thermalBypassState = {};
@@ -687,23 +675,10 @@ class ShengBattery : public IOPMPowerSource {
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
-        if (qcom_dwc3_vbus && ((bm.valid >> BmUsbOnline) & 1u)) {
-            const int usbType = ((bm.valid >> BmUsbType) & 1u) ? bm.value[BmUsbType] : -1;
-            const int xmProp7 = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : -1;
-            const int realType = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : -1;
-            const bool hasPps = ((auth.diagnostic_valid >> ChargeApdoMax) & 1u) && auth.diagnostic[ChargeApdoMax] > 0;
-            const bool dedicatedCharger = (usbType == 2 || (usbType >= 5 && usbType <= 12) ||
-                                           xmProp7 == 2 || (xmProp7 >= 5 && xmProp7 <= 12) ||
-                                           realType == 2 || (realType >= 5 && realType <= 12) || hasPps);
-            const int wantVbus = bm.value[BmUsbOnline] != 0 ? (dedicatedCharger ? 2 : 1) : 0;
-            static int lastVbus = -1;
-            if (wantVbus != lastVbus) {
-                lastVbus = wantVbus;
-                qcom_dwc3_vbus(wantVbus);
-            }
-        }
-        if (((bm.valid >> BmUsbOnline) & 1u) && sheng_touch_charger_changed) {
-            sheng_touch_charger_changed(bm.value[BmUsbOnline]);
+        if (bm.ucsi_source || bm.ucsi_detached || ((bm.valid >> BmUsbOnline) & 1u)) {
+            const int online = !bm.ucsi_source && !bm.ucsi_detached && bm.value[BmUsbOnline] > 0;
+            if (qcom_dwc3_vbus) qcom_dwc3_vbus(online);
+            if (sheng_touch_charger_changed) sheng_touch_charger_changed(online);
         }
         for (unsigned i = 0; i < 13; ++i)
             native_charger_stats[i] = (bm.valid >> charger[i]) & 1u ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
@@ -728,7 +703,7 @@ class ShengBattery : public IOPMPowerSource {
         int debouncedExternal = s.external;
         const int debounceState = sheng_battmgr_ac_debounce(
             &acDebounce, s.external_known, s.external,
-            ucsiExplicitlyDisconnected() ? 1 : 0, chargeNowMs(), &debouncedExternal);
+            bm.ucsi_detached || bm.ucsi_source, chargeNowMs(), &debouncedExternal);
         const bool acPendingDrop = debounceState == BmAcDebouncePending;
         if (acPendingDrop) {
             if (!acDebounceArmed && acDebounceTimer) {
@@ -761,13 +736,12 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
         if (s.external_known && !acPendingDrop) {
-            const bool isCharging = s.status_known ? s.charging : (s.external && s.percent < 100);
-            setIsCharging(isCharging);
-            if (s.status_known) flag("FullyCharged", s.fully_charged);
+            setIsCharging(s.charging);
+            flag("FullyCharged", s.fully_charged);
         }
         setAtWarnLevel(s.warn);
         setAtCriticalLevel(s.critical);
-        setCurrentCapacity((unsigned)s.percent);
+        if (s.charge_known) setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
@@ -804,7 +778,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
             putNum("PermanentFailureStatus", 0);
-            putNum("StateOfCharge", s.percent);
+            if (s.charge_known) putNum("StateOfCharge", s.percent);
             const OSSymbol *key = OSSymbol::withCString("BatteryData");
             if (key) setPSProperty(key, bdata);
             OSSafeReleaseNULL(key);
@@ -922,16 +896,7 @@ class ShengBattery : public IOPMPowerSource {
         recordChargeThermalStats();
     }
     void handle(int result) {
-        if (result == BmCycleDone) {
-            publish();
-            if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
-                int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
-                if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
-                if (type < 6 && (bm.valid >> BmRealType) & 1 && bm.value[BmRealType] >= 6 && bm.value[BmRealType] <= 8)
-                    type = bm.value[BmRealType];
-                sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
-            }
-        }
+        if (result == BmCycleDone && observeCable(true)) publish();
         pump();
         counters();
     }
@@ -966,7 +931,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
-                self->cableKnown = self->usbDisconnected = false;
+                self->cableKnown = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
             }
@@ -1016,7 +981,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
-                self->cableKnown = self->usbDisconnected = false;
+                self->cableKnown = false;
             }
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -1073,7 +1038,7 @@ class ShengBattery : public IOPMPowerSource {
             if (!length) break;
             if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
-                self->observeCable();
+                if (!self->observeCable()) self->counters();
                 self->pump();
                 continue;
             }
@@ -1100,8 +1065,7 @@ class ShengBattery : public IOPMPowerSource {
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
-                self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
-                if (self->usbDisconnected) {
+                if (self->bm.value[BmUsbOnline] == 0) {
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
                 }

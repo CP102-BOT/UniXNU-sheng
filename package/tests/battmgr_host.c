@@ -97,6 +97,111 @@ static unsigned run_cycle(ShengBattmgr *b)
     return n;
 }
 
+/* A connector change can arrive while any read is outstanding. */
+static void replace_during_refresh(void)
+{
+    uint8_t request[24], reply[24];
+    ShengBattmgr b;
+    ShengBatterySnapshot s;
+    board_answers = 1; usb_set_count = 0;
+    usb[0] = 1; usb[1] = 5000000; usb[4] = 900000; usb[5] = 100000;
+    battery[0] = 1; battery[9] = -2458000;
+    for (unsigned timeout = 0; timeout < 2; ++timeout) {
+        for (unsigned at = 0; at < BmFields; ++at) {
+            sheng_battmgr_init(&b);
+            usb[6] = usb[7] = board[7] = 8;
+            board[0x18] = 1; board[0x33] = 120;
+            sheng_battmgr_refresh(&b, 1);
+            CHECK(run_cycle(&b) == BmFields);
+            sheng_battmgr_refresh(&b, 1);
+            for (unsigned i = 0; i <= at; ++i) {
+                CHECK(sheng_battmgr_next(&b, request) == 24 && b.cursor == i);
+                answer(request, reply);
+                if (i != at) CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+            }
+            usb[6] = usb[7] = board[7] = 2;
+            board[0x18] = 0; board[0x33] = 33;
+            sheng_battmgr_connector(&b, 5u << 16, 1);
+            CHECK(sheng_battmgr_busy(&b) && !sheng_battmgr_next(&b, request));
+            if (timeout) sheng_battmgr_timeout(&b);
+            else CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+            CHECK(b.cycles_done == 1 && b.cursor == BmStatus && !b.in_flight);
+            sheng_battmgr_snapshot(&b, &s);
+            CHECK(!s.external_known && !s.status_known && !s.charging && !s.adapter_watts);
+            CHECK(!sheng_battmgr_port(&b) && !b.limit_samples && !b.limit_due);
+            CHECK(run_cycle(&b) == BmFields && b.cycles_done == 2 && !sheng_battmgr_next(&b, request));
+            sheng_battmgr_snapshot(&b, &s);
+            CHECK(s.external && s.charging && s.adapter_family == 0xe0004004u && !usb_set_count);
+        }
+    }
+}
+
+/* A wall charger may never set the UCSI connect bit. Only an observed
+ * connected-to-disconnected transition makes a loss of input immediate. */
+static void cable_edges(void)
+{
+    ShengBattmgr b;
+    ShengBatterySnapshot s;
+    ShengAcDebounce d;
+    int external;
+    sheng_battmgr_init(&b);
+    sheng_battmgr_ac_debounce_init(&d);
+    usb[0] = 1; usb[1] = 5000000; usb[6] = usb[7] = board[7] = 2;
+    battery[0] = 1; battery[9] = -2458000;
+    CHECK(sheng_battmgr_connector(&b, 5u << 16, 1));
+    run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!b.ucsi_detached && s.charging && sheng_battmgr_port(&b) == 2);
+    CHECK(sheng_battmgr_ac_debounce(&d, s.external_known, s.external, b.ucsi_detached, 0, &external) == BmAcDebounceStable && external);
+    usb[0] = 0;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(sheng_battmgr_ac_debounce(&d, s.external_known, s.external, b.ucsi_detached, 50, &external) == BmAcDebouncePending && external);
+    usb[0] = 1;
+    CHECK(sheng_battmgr_connector(&b, (3u << 16) | (1u << 19), 1));
+    run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!b.ucsi_detached && s.external && sheng_battmgr_port(&b) == 6);
+    CHECK(sheng_battmgr_ac_debounce(&d, s.external_known, s.external, b.ucsi_detached, 100, &external) == BmAcDebounceStable && external);
+    CHECK(sheng_battmgr_connector(&b, 0, 1));
+    failing_usb = 0; usb[1] = 44000;
+    run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(b.ucsi_detached && s.external_known && !s.external && !s.charging);
+    CHECK(sheng_battmgr_ac_debounce(&d, s.external_known, s.external, b.ucsi_detached, 150, &external) == BmAcDebounceStable && !external);
+    failing_usb = 0xffffffffu; usb[1] = 5000000;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!b.ucsi_detached && s.external && s.charging && sheng_battmgr_port(&b) == 2);
+}
+
+/* A notification queued after reading the old port must not send its
+ * current limit before refreshing the new port. */
+static void limit_during_notification(void)
+{
+    ShengBattmgr b;
+    uint8_t req[24], rep[24], note[16] = {0};
+    sheng_battmgr_init(&b);
+    usb_set_count = 0; usb[0] = 1; usb[1] = 44000;
+    usb[4] = 900000; usb[5] = 100000; usb[6] = usb[7] = board[7] = 1;
+    for (int i = 0; i < 2; ++i) {sheng_battmgr_refresh(&b, 1); run_cycle(&b);}
+    CHECK(!b.limit_samples && !b.limit_due && !usb_set_count);
+    usb[1] = 5000000;
+    sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+    CHECK(b.limit_samples == 1 && !b.limit_due);
+    sheng_battmgr_refresh(&b, 1);
+    while (b.cursor != BmThermalLevelMax) {
+        CHECK(sheng_battmgr_next(&b, req) == 24);
+        answer(req, rep);
+        CHECK(sheng_battmgr_receive(&b, rep, 24) == BmAnswer);
+    }
+    CHECK(sheng_battmgr_next(&b, req) == 24);
+    answer(req, rep);
+    put32(note, SHENG_BATTMGR_OWNER); put32(note + 4, SHENG_BATTMGR_TYPE_NOTIFY);
+    put32(note + 8, SHENG_BATTMGR_OP_NOTIFICATION);
+    CHECK(sheng_battmgr_receive(&b, note, sizeof note) == BmNotified);
+    usb[6] = usb[7] = board[7] = 8;
+    CHECK(sheng_battmgr_receive(&b, rep, 24) == BmCycleDone);
+    CHECK(!b.limit_due && !b.limit_samples);
+    run_cycle(&b);
+    CHECK(sheng_battmgr_port(&b) == 8 && !b.limit_due && !usb_set_count);
+}
+
 int main(void)
 {
     ShengBattmgr b;
@@ -176,29 +281,30 @@ int main(void)
     CHECK(!s.temperature_valid);
     battery[13] = 2950;
 
-    /* With the fuel gauges answering, the charge is their remaining over full: (1000 + 1000) / (5000 + 4800) = 20 %, whatever the
-     * capacity property says; a gauge that stops answering falls back to the property. */
+    /* The local ADSP exposes both packs in uAh at 8a/8b and a6/a7. The primary SOC wins. */
     board_answers = 1;
-    board[0x8a] = 1000; board[0x8b] = 5000; board[0xa6] = 1000; board[0xa7] = 4800;
-    battery[4] = 100;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    sheng_battmgr_snapshot(&b, &s);
+    board[0x8a] = 52000; board[0x8b] = 4603000; board[0xa6] = 1000000; board[0xa7] = 4800000;
+    battery[4] = 5200;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(b.value[BmGauge1Remaining] == 52000 && b.value[BmGauge1Full] == 4603000);
+    CHECK(s.percent == 52 && s.charge_known && !s.critical);
+    failing_battery = 4;
+    board[0x8a] = 1000000; board[0x8b] = 5000000;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 20 && s.charge_known && !s.critical);
-    board[0xa6] = 4800;  /* rounds: 5800 * 100 / 9800 = 59.18 */
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    sheng_battmgr_snapshot(&b, &s);
+    board[0xa6] = 4800000;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 59);
-    board[0x8a] = 5000; board[0xa6] = 4900;  /* more than full reads 100 */
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    sheng_battmgr_snapshot(&b, &s);
+    board[0x8a] = 5000000; board[0xa6] = 4900000;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 100);
+    board[0x8a] = -1;  /* invalid before conversion to mAh */
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(s.percent == 37 && s.charge_known);
+    failing_battery = 0xffffffffu;
+    battery[4] = 100;
     board_answers = 0;
-    sheng_battmgr_refresh(&b, 0);
-    run_cycle(&b);
-    sheng_battmgr_snapshot(&b, &s);
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 1 && s.charge_known && s.critical);
     battery[4] = 180;
 
@@ -321,9 +427,12 @@ int main(void)
 
     /* A computer's standard port (SDP) at 100 mA: after the cycle the limit goes up to 900 mA, once; the next cycle reads it back. */
     sheng_battmgr_init(&b);
+    usb[1] = 5000000; usb[4] = 900000;
     usb[0] = 1; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
     sheng_battmgr_refresh(&b, 1);
-    CHECK(run_cycle(&b) == BmFields && b.limit_due == 900000);
+    CHECK(run_cycle(&b) == BmFields && !b.limit_due);
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    CHECK(b.limit_due == 900000);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
     CHECK(le32(request + 20) == 900000 && sheng_battmgr_next(&b, reply) == 0);  /* one in flight */
     answer(request, reply);
@@ -343,9 +452,11 @@ int main(void)
     }
     CHECK(usb_set_count == 3 && b.limit_tries == 3);
     /* A charging downstream port (CDP) asks for 1.5 A, tries counted afresh; a dedicated charger and an unset value ask for nothing. */
-    usb[7] = 3; usb[6] = 3;
+    usb[7] = 3; usb[6] = 3; usb[4] = 1500000;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
+    CHECK(!b.limit_due);
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
     CHECK(b.limit_due == 1500000 && b.limit_tries == 0);
     /* a refused set and a timed-out one count as tries */
     usb_set_result = 7;
@@ -369,6 +480,7 @@ int main(void)
 
     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
     board_answers = 1;
+    battery[15] = 0;  /* force the dual-gauge fallback */
     board[0x8a] = 3100000; board[0x8b] = 4600000; board[0xa6] = 3139000; board[0xa7] = 4487000;
     board[0x33] = 33; board[0x18] = 0; board[0x07] = 0;
     usb[0] = 1; usb[6] = 3; usb[7] = 3; usb[1] = 4572000; usb[4] = 900000; usb[3] = 900000;
@@ -387,6 +499,13 @@ int main(void)
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.adapter_family == 0xe000400au && s.adapter_watts == 120);
+    board[0x18] = -1;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!(b.valid & (UINT64_C(1) << BmPdVerified)) && s.adapter_watts == 26);
+    board[0x18] = 2; usb[4] = 0; usb[3] = INT32_MIN;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!(b.valid & (UINT64_C(1) << BmPdVerified)) && !s.adapter_ma && !s.adapter_watts);
+    board[0x18] = 0; usb[4] = 3000000; usb[3] = 900000;
     board_answers = 0;
 
     /* Plugging or unplugging external power, once a first reading is in, counts as a user action. An unknown reading (no answer
@@ -799,7 +918,7 @@ int main(void)
         board_answers = 1;
         usb_set_count = 0;
         usb_set_result = 0;
-        usb[0] = 1; usb[4] = 500000; usb[5] = 500000;
+        usb[0] = 1; usb[1] = 5000000; usb[4] = 500000; usb[5] = 500000;
         usb[6] = 1; usb[7] = 6; board[0x07] = 1; /* adap=PD, real_type=SDP */
         sheng_battmgr_init(&b);
         b.sdp_limit_ua = 900000u;
@@ -807,9 +926,11 @@ int main(void)
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
 
-        usb[6] = 1; usb[7] = 1; board[0x07] = 3; /* adap=SDP, real_type=CDP -> 1500 mA */
+        usb[6] = 1; usb[7] = 1; usb[4] = 1500000; board[0x07] = 3; /* adap=SDP, real_type=CDP -> 1500 mA */
         sheng_battmgr_refresh(&b, 0);
         run_cycle(&b);
+        CHECK(!b.limit_due);
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 24);
         answer(request, reply);
         CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
@@ -826,6 +947,68 @@ int main(void)
         board_answers = 0;
     }
 
+    /* PD evidence from any one PMIC field vetoes computer ICL and SDP discharge filtering. */
+    board_answers = 1; usb_set_count = 0;
+    usb[0] = 1; usb[1] = 5000000; usb[4] = 900000; usb[5] = 500000;
+    battery[0] = 1; battery[9] = 250000;
+    for (int type=6; type<=8; ++type) for (int field=0; field<3; ++field) {
+        usb[6] = field == 0 ? type : 1;
+        usb[7] = field == 1 ? type : 1;
+        board[7] = field == 2 ? type : 1;
+        sheng_battmgr_init(&b);
+        for (int i=0; i<3; ++i) {
+            sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+            sheng_battmgr_snapshot(&b, &s);
+            CHECK(!b.limit_due && s.charging && s.adapter_family == 0xe000400au && !usb_set_count);
+        }
+    }
+    usb[6] = usb[7] = board[7] = 1;
+    usb[0] = 0;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    usb[0] = 1;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    CHECK(!b.limit_due);  /* two fresh cycles after each plug, even late in boot */
+    failing_usb = 1;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    CHECK(!b.limit_due);
+    failing_usb = 0xffffffffu;
+    battery[9] = INT32_MIN;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!s.current_ma);  /* invalid current must not overflow on sign conversion */
+    /* An online PMIC is sufficient with no UCSI connect bit. Source role never charges.
+     * A missing online sample alone can be recovered via fresh battery and VBUS readings. */
+    sheng_battmgr_init(&b);
+    battery[9] = -2458000; usb[0] = 1; usb[7] = 2; usb[6] = 2; board[7] = 2;
+    CHECK(sheng_battmgr_connector(&b, 5u << 16, 1));
+    CHECK(run_cycle(&b) == BmFields); sheng_battmgr_snapshot(&b, &s);
+    CHECK(s.external && s.charging && s.current_ma == 2458 && sheng_battmgr_port(&b) == 2);
+    sheng_battmgr_connector(&b, (3u << 16) | (1u << 19), 1);
+    CHECK(sheng_battmgr_port(&b) == 6 && b.ucsi_pd_sink);
+    sheng_battmgr_connector(&b, (3u << 16) | (1u << 19) | (1u << 20), 1);
+    sheng_battmgr_snapshot(&b, &s);
+    CHECK(!s.external && !s.charging && !sheng_battmgr_port(&b));
+    sheng_battmgr_init(&b); failing_usb = 0;
+    sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(s.external_known && s.external && s.charging && !b.limit_due);
+    sheng_battmgr_init(&b); usb[1] = 44000;
+    sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(!s.external_known && !s.external && !s.charging);
+    usb[1] = 5000000; usb[0] = 0; failing_usb = 0xffffffffu;
+    sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_snapshot(&b, &s);
+    CHECK(s.external_known && !s.external && !s.charging);
+    /* An explicit host capability below the configured USB limit must win. */
+    usb[0] = 1; usb[4] = 500000; usb[5] = 100000; usb[6] = usb[7] = board[7] = 1;
+    for (unsigned i = 0; i < 2; ++i) {sheng_battmgr_refresh(&b, 0); run_cycle(&b);}
+    CHECK(b.limit_due == 500000);
+    sheng_battmgr_connector(&b, (3u << 16) | (1u << 19), 1);
+    CHECK(!b.limit_due && !b.limit_samples && b.cursor == BmStatus && b.slow_due);
+    CHECK(!sheng_battmgr_connector(&b, (3u << 16) | (1u << 19), 0));
+    sheng_battmgr_refresh(&b, 0); sheng_battmgr_refresh(&b, 1); sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(run_cycle(&b) == BmFields && !b.limit_due);
+    replace_during_refresh();
+    cable_edges();
+    limit_during_notification();
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }

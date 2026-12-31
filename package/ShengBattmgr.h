@@ -30,8 +30,7 @@ extern "C" {
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
 #define SHENG_BATTMGR_FCC_DEFAULT_UA 22000000u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
-/* OS3.0 ADSP firmware shifted the board property table left: InputSuspend lives at 0x29, not 0x2a. */
-#define SHENG_BATTMGR_INPUT_SUSPEND 0x29u
+#define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
 #define SHENG_BATTMGR_SMART_CHG 0x70u
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
@@ -73,6 +72,9 @@ typedef struct {
      * (the firmware's, or -60 timed out) */
     uint32_t sdp_limit_ua;
     int32_t limit_port;
+    uint8_t limit_samples, ucsi_pd_sink, ucsi_source, discard_read;
+    uint8_t port_notified; /* a notification superseded the current ICL sample */
+    uint8_t ucsi_connected, ucsi_detached; /* observed unplug, cleared by live input */
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
@@ -138,6 +140,10 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+/* Share a single classification between the ICL, authentication and publication paths. */
+int sheng_battmgr_port(const ShengBattmgr *b);
+/* Returns 1 when the old attachment was retired and a full refresh was scheduled. */
+int sheng_battmgr_connector(ShengBattmgr *b, uint32_t status, int changed);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
