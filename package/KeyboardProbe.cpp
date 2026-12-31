@@ -53,6 +53,8 @@ extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_KeyboardCover.cpp");
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
+extern "C" void sheng_cpufreq_note_input(bool touch) __attribute__((weak_import));
+extern "C" volatile int32_t native_keyboard_hid_stats[6];
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
 extern "C" void sheng_keyboard_cover_tick(IOService *);
 extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
@@ -160,6 +162,7 @@ struct Keyboard {
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
     bool backlightIdleOff, lastBlanked, detachPending;
+    bool keysDown, consumerDown;  // Last successful reports, owned by the controller thread.
     uint8_t cyclePhase;           // 0 normal, 1 fallback VBUS off (350 ms), 2 fallback VBUS on (450 ms)
     uint32_t authSinceEpoch, coverCycles;
     uint64_t hallDue, hallPoll;   // milliseconds
@@ -506,14 +509,29 @@ IOService *createHid() {
     return device;
 }
 
+// A health read can return an empty report with a valid report ID. Only send
+// a key-up if this HID collection has keys down. A failed delivery leaves the
+// previous state intact so the next empty report can retry the release.
+bool submitCoverReport(const uint8_t *report, uint32_t length, bool active) {
+    Keyboard *kb = gKb;
+    bool *down = report[0] == WN8030_KEYBOARD_ID ? &kb->keysDown :
+                 report[0] == WN8030_CONSUMER_ID ? &kb->consumerDown : nullptr;
+    if (down && !active && !*down) return false;
+    // The multitouch converter needs empty packets to finish staged frames.
+    const int32_t before = native_keyboard_hid_stats[1];
+    sheng_keyboard_cover_input(kb->hid, report, length);
+    if (native_keyboard_hid_stats[1] == before) return false;
+    if (down) *down = active;
+    return true;
+}
+
 void releaseInputs() {
     uint8_t keyboard[WN8030_KEYBOARD_REPORT], consumer[WN8030_CONSUMER_REPORT], touchpad[WN8030_TOUCHPAD_REPORT];
     wn8030_release_reports(keyboard, consumer, touchpad);
-    IOService *hid = gKb->hid;
-    if (!hid) return;
-    sheng_keyboard_cover_input(hid, keyboard, sizeof keyboard);
-    sheng_keyboard_cover_input(hid, consumer, sizeof consumer);
-    sheng_keyboard_cover_input(hid, touchpad, sizeof touchpad);
+    if (!gKb->hid) return;
+    submitCoverReport(keyboard, sizeof keyboard, false);
+    submitCoverReport(consumer, sizeof consumer, false);
+    submitCoverReport(touchpad, sizeof touchpad, false);
 }
 
 bool screenExplicitlyBlanked() {
@@ -888,9 +906,6 @@ bool handleFrame() {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
         if (kb->hid && kb->inputEnabled && !screenExplicitlyBlanked()) {
             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
-            if (f.kind == Wn8030Keyboard && wn8030_is_typing_key(f.report)) {
-                kb->lastTypingKeyMs = now64;
-            }
             if (f.kind == Wn8030Touchpad) {
                 for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
                     const uint8_t *finger = f.report + 2 + 6 * i;
@@ -911,13 +926,20 @@ bool handleFrame() {
                 bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
                 wn8030_keep_lone_contact = savedLone;
             }
-            bool activeCover = (f.kind != Wn8030Touchpad) || (touchpad[1] != 0);
-            if (!activeCover) {
-                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
-                    if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
-                }
+            const uint8_t *report = f.kind == Wn8030Touchpad ? touchpad : f.report;
+            // Keyboard byte 1 holds modifiers, byte 2 is reserved. Consumer
+            // usages occupy both bytes. A panel that merely went dark can still
+            // be woken by a real press, unlike an explicitly disabled cover.
+            bool activeCover = report[1] != 0;
+            if (f.kind == Wn8030Keyboard) activeCover |= wn8030_is_typing_key(report) != 0;
+            else if (f.kind == Wn8030Consumer) activeCover |= report[2] != 0;
+            else {
+                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i)
+                    activeCover |= (report[2 + 6 * i] & 1u) != 0;
             }
+            if (!submitCoverReport(report, f.length, activeCover)) break;
             if (activeCover) {
+                if (f.kind == Wn8030Keyboard && wn8030_is_typing_key(report)) kb->lastTypingKeyMs = now64;
                 __atomic_store_n(&native_keyboard_last_input_abs, mach_absolute_time(), __ATOMIC_RELEASE);
                 kb->lastInputMs = now64;
                 if (kb->backlightIdleOff) {
@@ -925,8 +947,8 @@ bool handleFrame() {
                     kb->service.statePending = kb->link.attached;
                 }
                 tickleUserActivity(now64);
+                if (sheng_cpufreq_note_input) sheng_cpufreq_note_input(false);
             }
-            sheng_keyboard_cover_input(kb->hid, f.kind == Wn8030Touchpad ? touchpad : f.report, f.length);
             bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);
         }
         break;

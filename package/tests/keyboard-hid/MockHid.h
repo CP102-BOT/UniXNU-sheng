@@ -56,7 +56,7 @@ public:
 class OSNumber : public OSObject {
 public:
     uint64_t value = 0;
-    static OSNumber *withNumber(uint64_t v, unsigned) {auto p = new OSNumber; p->value = v; return p;}
+    static OSNumber *withNumber(unsigned long long v, unsigned) {auto p = new OSNumber; p->value = v; return p;}
     static OSNumber *withNumber(const char *, unsigned) = delete;
 };
 class IOMemoryDescriptor : public OSObject {
@@ -108,8 +108,10 @@ public:
         std::lock_guard<std::recursive_mutex> guard(lock); return action(owner, a, b, nullptr, nullptr);
     }
 };
+class IOPMrootDomain;
 class IOService : public OSObject {
 public:
+    static IOPMrootDomain *getPMRootDomain();
     bool terminated = false;
     IOService *attachedProvider = nullptr;
     virtual bool init() {return true;}

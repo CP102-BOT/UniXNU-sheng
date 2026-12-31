@@ -72,6 +72,28 @@ constexpr uint32_t kIOMessageSystemHasPoweredOn = 0xe0000300u;
 #pragma once
 typedef void *thread_t;
 typedef int wait_result_t;
+using event_t = void *;
+constexpr int THREAD_UNINT = 0, THREAD_WAITING = 1, THREAD_AWAKENED = 2, THREAD_CONTINUE_NULL = 0;
+constexpr unsigned NSEC_PER_MSEC = 1000000;
+static event_t waiting;
+static unsigned blocks, clears, wakes, timeoutMs;
+static void (*onRegister)(), (*onBlock)();
+static int assert_wait_timeout(event_t event, int, unsigned ms, unsigned scale) {
+    if (waiting || scale != NSEC_PER_MSEC) std::abort();
+    waiting = event;
+    timeoutMs = ms;
+    if (onRegister) onRegister();
+    return THREAD_WAITING;
+}
+static void thread_wakeup(event_t event) {
+    if (waiting == event) { waiting = nullptr; ++wakes; }
+}
+static void clear_wait(thread_t, int) { ++clears; waiting = nullptr; }
+static void thread_block(int) {
+    ++blocks;
+    if (onBlock) onBlock();
+    waiting = nullptr;
+}
 typedef int kern_return_t;
 constexpr kern_return_t KERN_SUCCESS = 0;
 typedef void (*thread_continue_t)(void *, wait_result_t);
@@ -137,6 +159,7 @@ static unsigned gChecks = 0;
 static std::vector<std::string> gOrder;
 static unsigned gPowerKeyPressed = 0;
 static unsigned gKbReconcileCalls = 0;
+static unsigned gCpuQuiesces = 0, gGpuQuiesces = 0;
 static unsigned gBacklightReconcileCalls = 0;
 static uint32_t gBacklightLastGen = 0;
 static uint32_t gFakeWakeGen = 0;
@@ -152,8 +175,14 @@ int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
 void sheng_audio_sleep_quiesce(void) {}
 void sheng_bt_sleep_quiesce(void) {}
-void sheng_gpu_sleep_quiesce(void) {}
-void sheng_cpufreq_sleep_quiesce(void) {}
+void sheng_gpu_sleep_quiesce(void) {
+    CHECK(sheng_system_sleeping == 1u && gCpuQuiesces == gGpuQuiesces);
+    ++gGpuQuiesces;
+}
+void sheng_cpufreq_sleep_quiesce(void) {
+    CHECK(sheng_system_sleeping == 1u && gGpuQuiesces == gCpuQuiesces + 1);
+    ++gCpuQuiesces;
+}
 void sheng_wifi_awdl_sleep_quiesce(void) {}
 void sheng_wifi_sleep_radio(int) {}
 void sheng_dp_sleep_quiesce(void) { gOrder.push_back("dp_quiesce"); }
@@ -211,7 +240,16 @@ int main() {
     // WillNotSleep clears sleeping, notifies keyboard & backlight, and requests user activity.
     gKbReconcileCalls = 0; gBacklightReconcileCalls = 0;
     root.userActiveReasons.clear();
-    sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+    // Timeouts only bound recovery. Model a 30 s transition with no resume.
+    for (unsigned i = 0; i < 30; ++i) {
+        sheng_wait_for_resume();
+        CHECK(timeoutMs == 1000 && !waiting && sheng_system_sleeping == 1);
+    }
+    CHECK(blocks == 30 && !wakes);
+    onBlock = [] { sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0); };
+    sheng_wait_for_resume();
+    onBlock = nullptr;
+    CHECK(blocks == 31 && wakes == 1 && !waiting);
     CHECK(sheng_system_sleeping == 0u);
     CHECK(__atomic_load_n(&gSleepGenState, __ATOMIC_ACQUIRE) == 0ull);
     CHECK(gKbReconcileCalls == 1u && gBacklightReconcileCalls == 1u && gBacklightLastGen == gStrongFakeWakeGen && gStrongFakeWakeGen == 1u);
@@ -233,7 +271,13 @@ int main() {
     CHECK(*reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) == 0u);
     restore();
     root.userActiveReasons.clear();
-    sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    // The resume callback may run before the waiter publishes, or while registering.
+    onRegister = [] { sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0); };
+    sheng_wait_for_resume();
+    onRegister = nullptr;
+    CHECK(wakes == 2 && clears == 1 && blocks == 31 && !waiting);
+    sheng_wait_for_resume();
+    CHECK(clears == 2 && blocks == 31 && !waiting);
     CHECK(root.userActiveReasons.empty());
 
     // 3. Packed 64-bit gSleepGenState: delayed gen-N CAS cannot overwrite gen-(N+1)'s intent.
@@ -295,6 +339,30 @@ int main() {
     sleepWake(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
     CHECK(gKbReconcileCalls == 1u);
     CHECK(root.userActiveReasons.size() == 1 && root.userActiveReasons[0] == "sheng power");
+
+    // 6. Rapid PM cancellations alternate between a closed lid and a new open intent.
+    // Neither reaches prepare(). Only a new lid-open intent may request activity.
+    __atomic_store_n(&sheng_pm_settings_mask, SHENG_PM_SETTINGS_DEFAULT, __ATOMIC_RELEASE);
+    const auto prepared = sheng_sleep_stats[1];
+    const auto quiesced = gCpuQuiesces;
+    const auto reconciled = gKbReconcileCalls;
+    root.userActiveReasons.clear();
+    constexpr unsigned cancellations = 96;
+    for (unsigned i = 0; i < cancellations; ++i) {
+        const bool open = i & 1u;
+        setLidOpen(false);
+        sleepWake(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+        if (open) {
+            setLidOpen(true);
+            sheng_sleep_note_lid_state(false);
+        }
+        sleepWake(nullptr, nullptr, kIOMessageSystemWillNotSleep, nullptr, nullptr, 0);
+        CHECK(!sheng_system_sleeping && !gSleepGenState && !waiting);
+        CHECK(root.userActiveReasons.size() == (i + 1) / 2);
+        if (open) CHECK(root.userActiveReasons.back() == "sheng lid");
+    }
+    CHECK(sheng_sleep_stats[1] == prepared && gCpuQuiesces == quiesced + cancellations);
+    CHECK(gGpuQuiesces == gCpuQuiesces && gKbReconcileCalls == reconciled + cancellations);
 
     printf("sheng sleep integration host: %u checks PASS\n", gChecks);
     return 0;

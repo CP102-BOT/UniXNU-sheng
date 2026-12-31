@@ -15,7 +15,7 @@ EXPORT = PACKAGE / 'BootDiagExport.c'
 
 
 def run(command, **kwargs):
-    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, **kwargs)
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120 if '-std=gnu++2b' in command else 30, **kwargs)
     if result.returncode:
         if result.stdout:
             print(result.stdout, end='')
@@ -131,10 +131,16 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
     temp = Path(temp)
     fake = temp / 'fake'
     for header in ('IOKit/IOService.h', 'IOKit/IOLib.h', 'IOKit/IOMemoryDescriptor.h',
-                   'pexpert/pexpert.h', 'kern/thread.h', 'mach/mach_time.h'):
+                   'pexpert/pexpert.h', 'kern/thread.h', 'kern/clock.h', 'mach/mach_time.h'):
         path = fake / header
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#pragma once\n')
+
+    # Include the production display notification path without GPU MMIO or HFI.
+    gpu = (PACKAGE / 'GpuPowerProbe.cpp').read_text()
+    start = gpu.index('uint64_t gDcvsLastDisplayWait')
+    stop = gpu.index('bool waitForGpuDemand(', start)
+    (fake / 'gpu_display_wait.inc').write_text(gpu[start:stop])
 
     c_source = temp / 'sysctl_host.c'
     c_object = temp / 'sysctl_host.o'
@@ -152,8 +158,9 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
 
     scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
                  'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion',
-                 'power-policy-lpm', 'panel-off-policy', 'thermal-derating', 'sleep-quiesce',
-                 'ack-thermal-policy', 'e-headroom-policy', 'gold-shed-policy', 'desktop-framing-no-choke',
+                 'power-policy-lpm', 'input-wait', 'display-wait', 'panel-off-policy', 'panel-window-wake',
+                 'thermal-derating', 'sleep-quiesce', 'sleep-cancel',
+                 'ack-thermal-policy', 'e-headroom-policy', 'gold-shed-policy', 'desktop-framing-no-choke', 'desktop-transition',
                  'd0-hid-boost', 'game-knee-policy', 'bright-idle-l3', 'panel-off-park', 'bright-save-policy')
     for scenario in scenarios:
         run([str(exe), scenario])

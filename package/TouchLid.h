@@ -28,6 +28,28 @@ static inline bool touch_lid_closed_word(uint32_t word) {return word == 1;}
 // The display driver's panel-off word (NativeLegacyDisplay.cpp): non-zero while the panel is powered off or blanked.
 static inline bool touch_panel_off_word(uint32_t word) {return word != 0;}
 
+// The worker sets this deadline only after it has released contacts and seen a valid
+// resting scan. The IRQ handler still acknowledges every edge. An open screen wins
+// even if the worker has not yet observed the open transition.
+static inline bool touch_rest_irq_due(uint64_t until, uint64_t now, bool resting)
+{
+    return !resting || !until || now - until < (1ull << 63);
+}
+
+// After a successful resting scan a later doze refresh may fail. Keep
+// checking at 1/12 of the normal interval, without moving the retry past
+// its original deadline. Never delay setup, errors or the first open IRQ.
+static inline uint64_t touch_rest_deadline(uint64_t now, uint64_t interval, uint64_t last_request,
+                                           bool confirmed, bool accepted, bool valid)
+{
+    if (!valid || !confirmed) return 0;
+    if (accepted) return now + interval;
+    const uint64_t elapsed = now - last_request;
+    if (elapsed >= interval) return 0;
+    const uint64_t remaining = interval - elapsed;
+    return now + (remaining < interval / 12 ? remaining : interval / 12);
+}
+
 // One touch frame: whether to publish it to HID. Active contacts always publish; the first zero-contact frame after
 // active contacts publishes once to deliver Tip-Up; subsequent idle zero-contact frames are suppressed.
 static inline bool touch_should_publish(int contacts, bool *had_contacts)

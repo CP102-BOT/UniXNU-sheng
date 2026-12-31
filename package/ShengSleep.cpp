@@ -74,6 +74,18 @@ volatile int32_t sheng_sleep_stats[8];
 volatile uint32_t sheng_system_sleeping;
 }
 
+// No driver locks held. Register first so a cancellation racing this wait
+// either clears the flag before our recheck or wakes the registered thread.
+// The timeout is a fallback for a missing notification, not the resume path.
+extern "C" void sheng_wait_for_resume(void) {
+    if (assert_wait_timeout((event_t)&sheng_system_sleeping, THREAD_UNINT, 1000u, NSEC_PER_MSEC) != THREAD_WAITING)
+        return;
+    if (!__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE))
+        clear_wait(current_thread(), THREAD_AWAKENED);
+    else
+        thread_block(THREAD_CONTINUE_NULL);
+}
+
 namespace {
 // Strictly PM-owned sleep generation counter (monotonic non-zero) and packed 64-bit atomic state
 // combining active_sleep_gen (upper 32, 0 while awake) with pending_intent_gen (lower 32).
@@ -247,6 +259,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&sheng_system_sleeping);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
@@ -272,6 +285,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&sheng_system_sleeping);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();

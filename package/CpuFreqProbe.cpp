@@ -15,7 +15,7 @@
 // A cluster whose cores are all off reads enable 0 and state 0 (int-143 read at 7 s, before the secondary cores ran), so the
 // probe maps the windows once and sheng_cpufreq_poll(), called every log round, votes each domain the first time it reads
 // enabled and refreshes the row. Nothing here is validated on the device until a boot has shown it.
-// Mode 4's governor runs every 16 ms: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
+// Mode 4 samples every 8 ms under load. Input can end an idle wait early: a CPU's busy share is 1 - its idle time over the window (sheng_cpu_idle_mach, a kernel helper
 // over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
 // frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
 // after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
@@ -43,6 +43,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -66,7 +67,7 @@ volatile uint32_t native_cpufreq_throttle[9];
 // Mode 4, per domain over the last 10 s: windows whose busiest CPU was at least 90 % busy, those of them voted below the highest level,
 // the running frequency in them as a percentage of the vote
 volatile uint32_t native_cpufreq_ramp[9];
-// Mode 4, one record per governor window (8 ms while active, 16 ms idle) while the diagnostic export holds a ring (BootDiagExport.c kernel.cpufreq.bin): the window's end
+// Mode 4, one record per governor window while the diagnostic export holds a ring (BootDiagExport.c kernel.cpufreq.bin): the window's end
 // (mach units), per domain the voted and the running frequency (MHz, the domain state register) and the busiest CPU's busy share (per
 // mille), and flags (1 touch boost, 2 frame floor). native_cpufreq_count counts every record; the ring keeps the last CpuFreqRing.
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
@@ -75,13 +76,12 @@ volatile uint32_t native_cpufreq_count;
 volatile uint32_t sheng_bright_save = 0u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
-extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
-extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_over[3] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+void sheng_wait_for_resume(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
@@ -822,9 +822,26 @@ sheng_cpufreq_policy currentPolicy(uint32_t thermalLevelOverride = UINT32_MAX) {
                                            gPanelOffSave ? 1u : 0u);
 }
 
-void quiesceForSleep() {
+// WillSleep and its cancellation can both fit inside one governor wait.
+// Only the PM callback publishes this reset. The governor consumes it under
+// gLock, keeping input and display hints received after cancellation.
+uint32_t hidActivity();
+uint32_t gSleepHidCount, gSleepDisplayWaitCount, gDisplayWaitCount;
+bool gResumePending;
+
+bool resumePending() {
+    return __atomic_load_n(&gResumePending, __ATOMIC_ACQUIRE);
+}
+
+void quiesceForSleep(bool fromPM = false) {
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
+    if (fromPM && gMode >= 4) {
+        gSleepHidCount = hidActivity();
+        gSleepDisplayWaitCount = __atomic_load_n(&gDisplayWaitCount, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gResumePending, true, __ATOMIC_RELEASE);
+    }
+    gSnapshot.flags = 0;
     for (unsigned d = 0; d < 3; ++d) {
         Window &w = gDomain[d];
         if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
@@ -904,6 +921,70 @@ void quiesceForSleep() {
     }
 }
 
+// Only the idle governor waits on this event. The HID path never takes the
+// governor lock, changes a vote or requests a system wake.
+enum : uint32_t { kWaitTouch = 1u, kWaitOtherHid = 2u, kWaitDisplay = 4u };
+uint32_t gHidWaitMask;
+
+bool systemSleeping() {
+    return &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+}
+
+// Raw HID diagnostics include failed submissions and synthetic key releases.
+// Count only successful notifications from the input producers, including
+// reports that arrived while the governor was between waits.
+uint32_t gTouchActivity, gOtherHidActivity;
+
+uint32_t hidActivity() {
+    uint32_t count = __atomic_load_n(&gTouchActivity, __ATOMIC_SEQ_CST);
+    if (gHidBoost) count += __atomic_load_n(&gOtherHidActivity, __ATOMIC_SEQ_CST);
+    return count;
+}
+
+bool inputWakeAllowed() {
+    return !systemSleeping() && currentPolicy().hid_boost_mode != SHENG_CPUFREQ_HID_NONE;
+}
+
+bool displayWakeAllowed() {
+    return !systemSleeping() && readPowerMode() == SHENG_PM_AUTO && !readPanelOff() && !readThermalLevel();
+}
+
+void wakeIdleGovernor(uint32_t source) {
+    uint32_t mask = __atomic_load_n(&gHidWaitMask, __ATOMIC_SEQ_CST);
+    if (!(mask & source)) return;
+    if (source == kWaitDisplay ? !displayWakeAllowed() : !inputWakeAllowed()) return;
+    if (__atomic_compare_exchange_n(&gHidWaitMask, &mask, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        thread_wakeup((event_t)&gHidWaitMask);
+}
+
+void waitForInput(unsigned ms, uint32_t previous, uint64_t lastT,
+                  bool watchDisplay = false, uint32_t previousDisplay = 0) {
+    if (assert_wait_timeout((event_t)&gHidWaitMask, THREAD_UNINT, ms, NSEC_PER_MSEC) != THREAD_WAITING) {
+        IOSleep(ms);
+        return;
+    }
+    // A report can arrive between sampling the counters and registering the
+    // waiter. Publish first, then recheck so either side observes the other.
+    uint32_t mask = gBoostMs ? (gHidBoost ? (kWaitTouch | kWaitOtherHid) : kWaitTouch) : 0u;
+    if (watchDisplay) mask |= kWaitDisplay;
+    __atomic_store_n(&gHidWaitMask, mask, __ATOMIC_SEQ_CST);
+    bool early;
+    if ((gBoostMs && hidActivity() != previous && inputWakeAllowed()) ||
+        (watchDisplay && __atomic_load_n(&gDisplayWaitCount, __ATOMIC_SEQ_CST) != previousDisplay && displayWakeAllowed())) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        early = true;
+    } else {
+        early = thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
+    }
+    __atomic_store_n(&gHidWaitMask, 0u, __ATOMIC_RELEASE);
+    if (early) {
+        // Keep the utilization window long enough to exclude tiny scheduler bursts.
+        uint64_t elapsedNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - lastT, &elapsedNs);
+        if (elapsedNs < 2000000ull) IOSleep(elapsedNs < 1000000ull ? 2u : 1u);
+    }
+}
+
 void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
@@ -916,20 +997,10 @@ void governorThread(void *, wait_result_t) {
     bool l3Ready = false;
     uint64_t boostAbs = 0, gentleBoostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
-    const unsigned gentleMs = gBoostMs > SHENG_CPUFREQ_LPM_HID_MAX_MS ? SHENG_CPUFREQ_LPM_HID_MAX_MS : gBoostMs;
+    const unsigned gentleMs = gBoostMs > SHENG_CPUFREQ_LPM_HID_MAX_MS ? static_cast<unsigned>(SHENG_CPUFREQ_LPM_HID_MAX_MS) : gBoostMs;
     nanoseconds_to_absolutetime((uint64_t)gentleMs * 1000000, &gentleBoostAbs);
-    // Touch reports (native_hid_input_events[6]), plus when cpufreq-hid-boost=1 (default): hardware/home button HID
-    // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
-    // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
-    auto hidActivity = [&]() -> uint32_t {
-        uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0;
-        if (gHidBoost) {
-            if (&native_hid_input_events) count += native_hid_input_events[4] + native_hid_input_events[5];
-            if (&native_keyboard_hid_stats) count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
-        }
-        return count;
-    };
     uint32_t hidCount = hidActivity();
+    uint32_t displayWaits = __atomic_load_n(&gDisplayWaitCount, __ATOMIC_SEQ_CST);
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
     // Track all GPU submit methods (Method 5/19/21 via exported helper when linked, else [5]+[19]+[21]).
@@ -941,6 +1012,7 @@ void governorThread(void *, wait_result_t) {
     uint32_t submits = gpuSubmitCount();
     uint64_t lastSubmitNs = 0;
     bool haveSubmit = false;
+    unsigned frameChecks = 0;
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     uint32_t full[3] = {}, late[3] = {};
@@ -964,7 +1036,7 @@ void governorThread(void *, wait_result_t) {
     bool brightQuiet = false;
     bool spiParked = false;
     for (;;) {
-        if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+        if (systemSleeping()) {
             if (!wasSleeping) {
                 quiesceForSleep();
                 curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
@@ -979,18 +1051,32 @@ void governorThread(void *, wait_result_t) {
                 renderWorkloadSt = {};
                 gameKneeSt = {};
                 memBcmCapSt = {};
+                hidCount = hidActivity();
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
                 reclaimMemBcmInFlight();
                 unlockMemBcm();
             }
-            IOSleep(50);
+            // Pending RPMh completions still need the short reclaim interval.
+            if (sheng_wait_for_resume && !(gMemBcm.ready && gMemBcm.inFlight)) sheng_wait_for_resume();
+            else IOSleep(50);
             continue;
         }
-        if (wasSleeping) {
-            wasSleeping = false;
+        if (wasSleeping || resumePending()) {
             IOLockLock(gLock);
+            if (systemSleeping()) {
+                IOLockUnlock(gLock);
+                continue;
+            }
+            wasSleeping = false;
+            if (resumePending()) {
+                hidCount = gSleepHidCount;
+                displayWaits = gSleepDisplayWaitCount;
+                __atomic_store_n(&gResumePending, false, __ATOMIC_RELEASE);
+            } else {
+                displayWaits = __atomic_load_n(&gDisplayWaitCount, __ATOMIC_SEQ_CST);
+            }
             for (unsigned d = 0; d < 3; ++d) {
                 if (ready[d]) cur[d] = findLevelAtForVoted(gLevels[d], gDomain[d].voted);
                 downNs[d] = 0;
@@ -1013,15 +1099,37 @@ void governorThread(void *, wait_result_t) {
             memHiStreak = 0u;
             brightQuiet = false;
             panelOffQuietNs = 0ull;
+            active = false;
+            boostEnd = frameEnd = 0;
             haveSubmit = false;
+            frameChecks = 0;
             submits = gpuSubmitCount();
             lastT = mach_absolute_time();
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
-        const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
+        uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
             ? 32u : prePolicy.poll_idle_ms;
-        IOSleep(active ? prePolicy.poll_active_ms : idleSleepMs);
+        // A compositor transition may start without a board HID report. Split
+        // just the first idle interval after a submission into 8 + 8 (+ 16)
+        // ms. Keep the normal 16/32 ms deadlines and accept input throughout.
+        // An output can become active inside a 200 ms panel-off wait.
+        // Arm across that transition and check live policy on delivery.
+        const bool watchDisplay = !active && !frameChecks && frameAbs;
+        if (frameChecks) {
+            if (!active && prePolicy.allow_framing && !prePolicy.sched_low_power && !readThermalLevel()) {
+                idleSleepMs = frameChecks > 1 ? prePolicy.poll_active_ms : prePolicy.poll_idle_ms;
+                --frameChecks;
+            } else {
+                frameChecks = 0;
+            }
+        }
+        if (!active && (boostAbs || watchDisplay))
+            waitForInput(idleSleepMs, hidCount, lastT, watchDisplay, displayWaits);
+        else
+            IOSleep(active ? prePolicy.poll_active_ms : idleSleepMs);
+        // Discard a window spanning quiesce, including a completed cancellation.
+        if (systemSleeping() || resumePending()) continue;
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -1031,6 +1139,12 @@ void governorThread(void *, wait_result_t) {
         const sheng_cpufreq_policy policy = currentPolicy(liveThermLevel);
         if (&sheng_sched_low_power)
             __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
+        if (policy.hid_boost_mode == SHENG_CPUFREQ_HID_NONE) boostEnd = 0;
+        if (!policy.allow_framing) {
+            frameEnd = 0;
+            haveSubmit = false;
+        }
+        displayWaits = __atomic_load_n(&gDisplayWaitCount, __ATOMIC_SEQ_CST);
         const uint32_t nowHid = hidActivity();
         if (nowHid != hidCount) {
             hidCount = nowHid;
@@ -1049,9 +1163,13 @@ void governorThread(void *, wait_result_t) {
                 if (policy.allow_framing && haveSubmit && nowNs >= lastSubmitNs && (nowNs - lastSubmitNs) <= 64000000ull) {
                     if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                     frameEnd = t + frameAbs;
+                } else if (policy.allow_framing && powerMode == SHENG_PM_AUTO && !liveThermLevel) {
+                    // A single batch does not qualify for a frame floor, even
+                    // if it contains submissions from several applications.
+                    frameChecks = 3u;
                 }
                 lastSubmitNs = nowNs;
-                haveSubmit = true;
+                haveSubmit = policy.allow_framing != 0;
             }
         }
         const bool framing = policy.allow_framing != 0 && t < frameEnd;
@@ -1074,11 +1192,15 @@ void governorThread(void *, wait_result_t) {
         }
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
-        winNs += ns;
         native_cpufreq_rec rec = {};
         rec.abs = t;
         rec.flags = (boost ? 1 : 0) | (framing ? 2 : 0);
         IOLockLock(gLock);
+        if (systemSleeping() || resumePending()) {
+            IOLockUnlock(gLock);
+            continue;
+        }
+        winNs += ns;
         snapshotBegin(t, ns, cpuBusy, rec.flags);
         ShengThermalBoostSnapshot tsnap = {};
         const bool tsnapHave = (&sheng_thermal_boost_snapshot) && sheng_thermal_boost_snapshot(&tsnap);
@@ -1594,8 +1716,22 @@ extern "C" void sheng_cpufreq_poll(void) {
     IOLockUnlock(gLock);
 }
 
+extern "C" void sheng_cpufreq_note_input(bool touch) {
+    if (systemSleeping()) return;
+    __atomic_fetch_add(touch ? &gTouchActivity : &gOtherHidActivity, 1u, __ATOMIC_SEQ_CST);
+    wakeIdleGovernor(touch ? kWaitTouch : kWaitOtherHid);
+}
+
+extern "C" void sheng_cpufreq_note_display_wait(void) {
+    // A suppressed wait must not be replayed if the panel comes back while
+    // the governor is registering. A wait alone never counts as a submission.
+    if (!displayWakeAllowed()) return;
+    __atomic_fetch_add(&gDisplayWaitCount, 1u, __ATOMIC_SEQ_CST);
+    wakeIdleGovernor(kWaitDisplay);
+}
+
 extern "C" void sheng_cpufreq_sleep_quiesce(void) {
-    quiesceForSleep();
+    quiesceForSleep(true);
 }
 
 extern "C" int sheng_cpufreq_panel_off_park_control(int set, int value) {

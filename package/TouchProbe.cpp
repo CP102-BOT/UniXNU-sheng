@@ -695,11 +695,17 @@ static void recordPaths(const nvt_touch_core &core, touch_trace_row frame, const
     IOLockUnlock(pathTrace.lock);
 }
 
+// Absolute Mach time, published only by the touch worker. Zero keeps normal IRQ delivery.
+static uint64_t gTouchRestUntil;
+
 static void touchIrq(void *) {
     if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
     gTouchPin[0xc / 4] = 0;
     if (pathTrace.lock) __atomic_store_n(&lastTouchIrq, mach_absolute_time(), __ATOMIC_RELEASE);
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+    // GPIO 25 shares the TLMM summary with the lid. Never mask the line or skip its ACK.
+    const uint64_t until = __atomic_load_n(&gTouchRestUntil, __ATOMIC_ACQUIRE);
+    if (until && !touch_rest_irq_due(until, mach_absolute_time(), touchResting())) return;
     queueTouchWork(TouchFrameReady);
 }
 // Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
@@ -885,6 +891,7 @@ static void touchThread(void *, wait_result_t) {
         struct touch_doze_state doze = {dozeStart, dozeStart, false};
         nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
         uint64_t lastDozeAsk = 0;
+        bool restConfirmed = false;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const auto touchTickleUserActivity = [&] {
             static uint64_t lastActivityMs = 0;
@@ -928,6 +935,8 @@ static void touchThread(void *, wait_result_t) {
             return rc;
         };
         const auto restoreScan = [&](bool reload) {
+            restConfirmed = false;
+            __atomic_store_n(&gTouchRestUntil, 0ull, __ATOMIC_RELEASE);
             if (hadContacts) {
                 publish(0, kNoContacts);
                 hadContacts = false;
@@ -963,6 +972,9 @@ static void touchThread(void *, wait_result_t) {
             }
             const uint32_t work = __atomic_exchange_n(&gTouchWork, 0u, __ATOMIC_ACQ_REL);
             if (work & TouchDisplayWake) {
+                restConfirmed = false;
+                touch_doze_contact(&doze, mach_absolute_time());
+                __atomic_store_n(&gTouchRestUntil, 0ull, __ATOMIC_RELEASE);
                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
                 IOSleep(30);
                 struct nvt_fw_info winfo = {};
@@ -996,6 +1008,8 @@ static void touchThread(void *, wait_result_t) {
                 hadContacts = false;
                 native_touch_contacts = 0;
             } else if (lidAction == TouchLidRebuild) {
+                restConfirmed = false;
+                __atomic_store_n(&gTouchRestUntil, 0ull, __ATOMIC_RELEASE);
                 nvt_touch_rebuild(s->core, NVT_REBUILD_LID);
                 native_touch_filter[1] = native_touch_filter[1] + 1;
                 lastCounter = 0xffffffffu;
@@ -1003,7 +1017,12 @@ static void touchThread(void *, wait_result_t) {
             }
             if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||
                 lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();
-            if (!(work & TouchFrameReady)) continue;
+            if (!(work & TouchFrameReady)) {
+                // A pending high pin will not generate another rising edge on cover open.
+                if (!(work & TouchDisplayWake) && lidAction == TouchLidRebuild && (rd32(s->tlmmIrq.va, 4) & 1))
+                    queueTouchWork(TouchFrameReady);
+                continue;
+            }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             do {
                 native_touch_loop_step = 1;
@@ -1172,13 +1191,19 @@ static void touchThread(void *, wait_result_t) {
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
-                // Closed-lid and panel-off frames are never processed, so rate-limit doze retries while the controller streams.
                 if (lidFeed.lifted && now - lastDozeAsk >= dozeAfter) {
                     lastDozeAsk = now;
                     native_touch_doze[0] = native_touch_doze[0] + 1;
                     const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
+                }
+                if (lidFeed.lifted) {
+                    const bool valid = appliedResponse == 0 && !busErrors && !badHeaders;
+                    if (valid && doze.asked) restConfirmed = true;
+                    const uint64_t until = touch_rest_deadline(now, dozeAfter, lastDozeAsk,
+                                                               restConfirmed, doze.asked, valid);
+                    __atomic_store_n(&gTouchRestUntil, until, __ATOMIC_RELEASE);
                 }
             }
         }

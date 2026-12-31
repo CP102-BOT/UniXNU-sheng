@@ -72,7 +72,51 @@ extern "C" uint64_t sheng_cpu_idle_mach(int);
 extern "C" int host_sysctl_test(void);
 extern "C" int host_sysctl_lut_test(void);
 
+// Deterministic XNU wait model. Hooks inject reports on either side of arming.
+using event_t = void *;
+static constexpr int THREAD_WAITING = 1, THREAD_AWAKENED = 2, THREAD_TIMED_OUT = 3;
+static constexpr int THREAD_UNINT = 0, THREAD_CONTINUE_NULL = 0, NSEC_PER_MSEC = 1000000;
+static unsigned gWaitMs, gWakeCalls, gClearCalls;
+static event_t gWaitingOn;
+static std::function<void()> gOnRegister, gOnBlock;
+static thread_t current_thread() { return nullptr; }
+static wait_result_t assert_wait_timeout(event_t event, int, unsigned ms, unsigned scale) {
+    if (scale != NSEC_PER_MSEC) std::abort();
+    gWaitingOn = event;
+    gWaitMs = ms;
+    if (gOnRegister) gOnRegister();
+    return THREAD_WAITING;
+}
+static void thread_wakeup(event_t event) {
+    // A timeout can dequeue the thread before the producer sees the disarm.
+    if (!gWaitingOn) return;
+    if (event != gWaitingOn) std::abort();
+    gWaitingOn = nullptr;
+    ++gWakeCalls;
+}
+static void clear_wait(thread_t, int) {
+    gWaitingOn = nullptr;
+    ++gClearCalls;
+}
+static wait_result_t thread_block(int) {
+    if (gOnBlock) gOnBlock();
+    if (!gWaitingOn) return THREAD_AWAKENED;
+    gWaitingOn = nullptr;
+    IOSleep(gWaitMs);
+    return THREAD_TIMED_OUT;
+}
+
+extern "C" {
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+void sheng_cpufreq_note_display_wait(void) __attribute__((weak_import));
+volatile uint32_t native_gpu_dcvs_extra[5];
+}
+#include "gpu_display_wait.inc"
+
 #include "../CpuFreqProbe.cpp"
+#include "../MonitorMetrics.h"
 
 extern "C" {
 volatile uint32_t native_adreno_method_stats[22][4];
@@ -672,6 +716,13 @@ static int mode4Test() {
     CHECK(wideField(lineFor(text, "version="), "sample_ns") == nsForRaw(gAbsTime.load()));
     CHECK(cpuFields(text) == wantedBusy);
     CHECK(coherentSnapshot(text));
+    // The menu extra must read the production v1 text, including the distinction
+    // between observed frequency and requested operating point.
+    const auto perf = sheng_monitor::performance(text);
+    CHECK(perf && perf->powerMode == SHENG_PM_AUTO);
+    for (const auto &d : perf->domain) {
+        CHECK(d.stateKHz == 384000 && d.voteKHz == 576000 && !d.turboRequested);
+    }
     for (unsigned d = 0; d < 3; ++d) {
         const std::string line = lineFor(text, "d" + std::to_string(d) + " ");
         CHECK(field(line, "ready") == 1 && field(line, "vote_valid") == 1);
@@ -714,6 +765,7 @@ static int mode4Test() {
     }
     std::atomic<bool> keepReading{true};
     std::atomic<unsigned> reads{0}, failures{0};
+    unsigned readyReaders = 0;
     std::vector<std::thread> readers;
     std::thread writer([] { try { governorThread(nullptr, 0); } catch (const StopSampler &) {} });
     {
@@ -721,6 +773,7 @@ static int mode4Test() {
         gSleepCv.wait(guard, [] { return gSleepWaiting; });
     }
     for (unsigned i = 0; i < 3; ++i) readers.emplace_back([&] {
+        bool first = true;
         while (keepReading.load(std::memory_order_relaxed)) {
             char buffer[SHENG_CPUFREQ_SNAPSHOT_TEXT];
             const size_t length = sheng_cpufreq_snapshot_text(buffer, sizeof buffer);
@@ -728,8 +781,19 @@ static int mode4Test() {
                 (std::string(buffer).find("busy_valid=1") != std::string::npos && !coherentSnapshot(buffer)))
                 failures.fetch_add(1, std::memory_order_relaxed);
             reads.fetch_add(1, std::memory_order_relaxed);
+            if (first) {
+                first = false;
+                std::lock_guard<std::mutex> guard(gSleepMutex);
+                ++readyReaders;
+                gSleepCv.notify_all();
+            }
         }
     });
+    // The writer can otherwise finish all 32 steps before a reader runs.
+    {
+        std::unique_lock<std::mutex> guard(gSleepMutex);
+        gSleepCv.wait(guard, [&] { return readyReaders == readers.size(); });
+    }
     for (unsigned step = 0; step < 32; ++step) {
         {
             std::lock_guard<std::mutex> guard(gSleepMutex);
@@ -746,7 +810,8 @@ static int mode4Test() {
     keepReading.store(false, std::memory_order_relaxed);
     for (auto &reader : readers) reader.join();
     gSleepGated = false;
-    CHECK(reads.load() > 0 && failures.load() == 0);
+    CHECK(reads.load() >= readers.size());
+    CHECK(failures.load() == 0);
     CHECK(wideField(lineFor(snapshot(), "version="), "sequence") == 34);
     CHECK(native_cpufreq_count == 0 && native_cpufreq_ring == nullptr);
     cleanup();
@@ -783,7 +848,7 @@ static int boostDefaultOffTest() {
     native_thermal_info[0] = 2;
     for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 40000;
     sheng_cpufreq_probe();
-    native_hid_input_events[6] = 1;
+    sheng_cpufreq_note_input(true);
     gBusySchedule = {{1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000}};
     gSleepCalls = 0;
     try { governorThread(nullptr, 0); CHECK(false); }
@@ -828,7 +893,7 @@ static int boostThermalGateTest() {
     // 2. Valid thermal (60C), but touch boost at 50% busy -> non-turbo max only.
     native_thermal_info[0] = 2;
     for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 60000;
-    native_hid_input_events[6] = 2;
+    sheng_cpufreq_note_input(true);
     text = runOne({100, 100, 100, 100, 100, 100, 100, 500});
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
@@ -1170,7 +1235,7 @@ static int powerPolicyLpmTest() {
             idleD1 = gDomain[1].votedKHz;
             idleD2 = gDomain[2].votedKHz;
             idleL3 = gL3.votedKHz;
-            native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            sheng_cpufreq_note_input(true);
         } else if (step == 22) {
             touchD1 = gDomain[1].votedKHz;
             touchD2 = gDomain[2].votedKHz;
@@ -1198,6 +1263,259 @@ static int powerPolicyLpmTest() {
     return 0;
 }
 
+static int inputWaitTest() {
+    initSm8550Windows();
+    configure(4);
+    sheng_cpufreq_probe();
+    CHECK(gBoostMs && gHidBoost);
+    const auto report = [](bool touch) {
+        if (touch) __atomic_fetch_add(&native_hid_input_events[6], 1u, __ATOMIC_SEQ_CST);
+        else __atomic_fetch_add(&native_keyboard_hid_stats[1], 1, __ATOMIC_SEQ_CST);
+        sheng_cpufreq_note_input(touch);
+    };
+    const auto wait = [&](unsigned ms) {
+        gBusySchedule.assign(1, {});
+        gSleepCalls = gWakeCalls = gClearCalls = 0;
+        const auto t = mach_absolute_time();
+        waitForInput(ms, hidActivity(), t);
+        CHECK(!gWaitingOn && !gHidWaitMask);
+        return nsForRaw(mach_absolute_time() - t);
+    };
+    report(true); // no registered waiter
+    CHECK(!gWakeCalls);
+    gOnBlock = [&] { report(true); report(true); report(false); };
+    CHECK(wait(32) == nsForRaw(rawForNs(2000000)));
+    CHECK(gWakeCalls == 1 && !gClearCalls);
+    gOnBlock = nullptr;
+    gOnRegister = [&] { report(false); };
+    CHECK(wait(16) == nsForRaw(rawForNs(2000000)));
+    CHECK(!gWakeCalls && gClearCalls == 1);
+    gOnRegister = nullptr;
+    gOnBlock = [&] { report(false); };
+    gHidBoost = false;
+    CHECK(wait(16) == nsForRaw(rawForNs(16000000)) && !gWakeCalls);
+    gHidBoost = true;
+    native_legacy_panel_off = 1;
+    CHECK(wait(200) == nsForRaw(rawForNs(200000000)) && !gWakeCalls);
+    native_external_display_active = 1;
+    CHECK(wait(16) == nsForRaw(rawForNs(2000000)) && gWakeCalls == 1);
+    native_external_display_active = 0;
+    sheng_system_sleeping = 1;
+    native_legacy_panel_off = 0;
+    CHECK(wait(16) == nsForRaw(rawForNs(16000000)) && !gWakeCalls);
+    sheng_system_sleeping = 0;
+
+    // Recheck live policy at notification time, including a thermal change
+    // between arming the wait and the next input.
+    gOnBlock = [&] { sheng_thermal_pressure_level = 3; report(true); };
+    CHECK(wait(32) == nsForRaw(rawForNs(32000000)) && !gWakeCalls);
+    sheng_thermal_pressure_level = 0;
+    gOnBlock = [&] { IOSleep(6); report(true); };
+    CHECK(wait(32) == nsForRaw(rawForNs(6000000)) && gWakeCalls == 1);
+    const auto activity = hidActivity();
+    gOnBlock = [&] {
+        // An idle tick, failed touch submission and synthetic cover release
+        // update diagnostics only, even at the next polling deadline.
+        __atomic_fetch_add(&native_hid_input_events[3], 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&native_hid_input_events[6], 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&native_keyboard_hid_stats[1], 1, __ATOMIC_SEQ_CST);
+    };
+    CHECK(wait(16) == nsForRaw(rawForNs(16000000)) && !gWakeCalls);
+
+    CHECK(hidActivity() == activity);
+    // The first successful report after unblank ends the old panel-off wait.
+    // Subsequent reports in the boost interval keep the normal 8 ms cadence.
+    native_legacy_panel_off = 1;
+    gSleepCalls = gWakeCalls = 0;
+    gBusySchedule.assign(2, {});
+    gOnBlock = [&] {
+        CHECK(gWaitMs == 200);
+        native_legacy_panel_off = 0;
+        report(true);
+    };
+    gOnSleepStep = [&](size_t step) {
+        if (step == 1) {
+            CHECK(field(lineFor(snapshot(), "version="), "touch_boost") == 1);
+            CHECK(wideField(lineFor(snapshot(), "version="), "interval_ns") == nsForRaw(rawForNs(2000000)));
+            report(true);
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gWakeCalls == 1);
+    CHECK(wideField(lineFor(snapshot(), "version="), "interval_ns") == nsForRaw(rawForNs(8000000)));
+    gOnBlock = nullptr;
+
+    // WillSleep during a busy window must not undo the synchronous low votes.
+    const auto sequence = gSnapshot.sequence;
+    gBusySchedule.assign(1, {1000,1000,1000,1000,1000,1000,1000,1000});
+    gSleepCalls = 0;
+    gOnSleepStep = [&](size_t) {
+        sheng_system_sleeping = 1;
+        sheng_cpufreq_sleep_quiesce();
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    CHECK(gSnapshot.sequence == sequence);
+    CHECK(gDomain[1].votedKHz == 300000 && gDomain[2].votedKHz == 300000);
+    gOnSleepStep = nullptr;
+    sheng_system_sleeping = 0;
+    cleanup();
+    return 0;
+}
+
+// PM can quiesce the domains and cancel sleep entirely within one active
+// window. The next sample must use the low votes as its starting point.
+static int sleepCancelTest() {
+    initSm8550Windows();
+    configure(4);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 0;
+    sheng_cpufreq_probe();
+    for (bool freshInput : {false, true}) {
+        gSleepCalls = 0;
+        gBusySchedule.assign(4, {});
+        gOnSleepStep = [&](size_t step) {
+            if (step < 2) {
+                gAdrenoSubmitExtra += 4;
+                if (!step) sheng_cpufreq_note_input(false);
+            } else if (step == 2) {
+                CHECK(gSnapshot.flags == 3u);
+                sheng_cpufreq_note_input(false); // pending before WillSleep
+                sheng_system_sleeping = 1;
+                sheng_cpufreq_sleep_quiesce();
+                CHECK(gDomain[2].votedKHz == 300000);
+                CHECK(!gSnapshot.flags);
+                const auto activity = hidActivity();
+                sheng_cpufreq_note_input(true);
+                CHECK(hidActivity() == activity);
+                sheng_system_sleeping = 0; // WillNotSleep before the next sample
+                if (freshInput) sheng_cpufreq_note_input(false);
+            }
+        };
+        try { governorThread(nullptr, 0); CHECK(false); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+        std::printf("short cancellation: fresh input=%u flags=%u d2=%u kHz\n",
+                    unsigned(freshInput), unsigned(gSnapshot.flags), gDomain[2].votedKHz);
+        CHECK(gSnapshot.flags == (freshInput ? 1u : 0u));
+        if (freshInput) {
+            CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(2000000)));
+            CHECK(gDomain[2].votedKHz > 300000);
+        }
+    }
+    // Repeated PM pairs can be shorter than the old panel-off wait. Only
+    // events after the final cancellation may shorten the next sample.
+    for (unsigned cycle = 0; cycle < 96; ++cycle) {
+        const bool external = cycle & 1u;
+        const bool key = cycle % 3 == 1;
+        const bool display = cycle % 3 == 2;
+        native_legacy_panel_off = 1;
+        native_external_display_active = 0;
+        gSleepCalls = gWakeCalls = gClearCalls = 0;
+        gBusySchedule.assign(2, {});
+        const auto sequence = gSnapshot.sequence;
+        gOnBlock = [&] {
+            if (gSleepCalls) return;
+            CHECK(gWaitMs == 200);
+            IOSleep(3);
+            for (unsigned i = 0; i < 3; ++i) {
+                sheng_system_sleeping = 1;
+                sheng_cpufreq_sleep_quiesce();
+                sheng_cpufreq_note_display_wait();
+                sheng_system_sleeping = 0;
+                native_legacy_panel_off = external;
+                native_external_display_active = external;
+                if (i != 2) {
+                    sheng_cpufreq_note_input(false);
+                    sheng_cpufreq_note_display_wait();
+                }
+            }
+            if (key) sheng_cpufreq_note_input(false);
+            if (display) sheng_cpufreq_note_display_wait();
+        };
+        try { governorThread(nullptr, 0); CHECK(false); } catch (const StopSampler &) {}
+        gOnBlock = nullptr;
+        CHECK(gSnapshot.sequence == sequence + 1 && !gSnapshot.panelOff);
+        CHECK(gSnapshot.flags == (key ? 1u : 0u));
+        if (cycle < 3)
+            std::printf("cancellation cycle=%u key=%u display=%u interval=%llu ns wake=%u clear=%u\n",
+                        cycle, unsigned(key), unsigned(display), (unsigned long long)gSnapshot.intervalNs,
+                        gWakeCalls, gClearCalls);
+        CHECK(gWakeCalls == 1);
+        CHECK(gClearCalls == unsigned(key || display));
+        CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(key || display ? 2000000 : 16000000)));
+    }
+    cleanup();
+    return 0;
+}
+
+// Stay awake with the internal panel off, then start a four-window swap
+// without a board HID event. The output can be the panel or an external one.
+static int panelWindowWakeTest() {
+    initSm8550Windows();
+    configure(4);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 0;
+    sheng_cpufreq_probe();
+    for (bool external : {false, true}) {
+        native_legacy_panel_off = 1;
+        native_external_display_active = 0;
+        const size_t darkWindows = external ? 30u : 8u * 3600u * 5u;
+        const auto start = mach_absolute_time(), sequence = gSnapshot.sequence;
+        const auto hid = hidActivity();
+        gSleepCalls = gWakeCalls = 0;
+        gBusySchedule.assign(darkWindows + 2, {});
+        gOnBlock = [&] {
+            if (gSleepCalls < darkWindows) {
+                if (gSleepCalls % 60 == 0) {
+                    gAdrenoSubmitExtra += 4;
+                    sheng_cpufreq_note_display_wait();
+                }
+                return;
+            }
+            if (gSleepCalls != darkWindows) return;
+            CHECK(!sheng_system_sleeping && !gWakeCalls && !gSnapshot.flags);
+            CHECK(gSnapshot.sequence - sequence == darkWindows);
+            CHECK(mach_absolute_time() - start == darkWindows * rawForNs(200000000ull));
+            CHECK(gWaitMs == 200);
+            // A dark fence may still be pending in the same GPU poll window.
+            __atomic_store_n(&gDcvsPendingDisplayWait, 0u, __ATOMIC_RELEASE);
+            const auto gpuHints = native_gpu_dcvs_extra[0];
+            const auto cpuHints = gDisplayWaitCount;
+            sheng_gpu_note_display_wait();
+            CHECK(!gWakeCalls && native_gpu_dcvs_extra[0] == gpuHints + 1);
+            IOSleep(3);
+            if (external) native_external_display_active = 1;
+            else native_legacy_panel_off = 0;
+            gAdrenoSubmitExtra += 4;
+            std::array<std::thread, 4> windows;
+            for (auto &worker : windows) worker = std::thread(sheng_gpu_note_display_wait);
+            for (auto &worker : windows) worker.join();
+            CHECK(native_gpu_dcvs_extra[0] == gpuHints + 1);
+            CHECK(gDisplayWaitCount == cpuHints + 1);
+            std::printf("panel-off windows=%zu external=%u wake calls after unblank=%u\n",
+                        darkWindows, unsigned(external), gWakeCalls);
+            CHECK(gWakeCalls == 1);
+        };
+        gOnSleepStep = [&](size_t step) {
+            if (step != darkWindows + 1) return;
+            CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(3000000)));
+            CHECK(!gSnapshot.panelOff && !gSnapshot.flags);
+            gAdrenoSubmitExtra += 4; // a separate batch at the next sample
+        };
+        try { governorThread(nullptr, 0); CHECK(false); } catch (const StopSampler &) {}
+        gOnBlock = nullptr;
+        gOnSleepStep = nullptr;
+        CHECK(gWakeCalls == 1 && hidActivity() == hid);
+        CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(8000000)));
+        CHECK(gSnapshot.flags == 2u);
+    }
+    cleanup();
+    return 0;
+}
+
 static int panelOffPolicyTest() {
     initSm8550Windows();
     configure(4, 0, 0, 1, 85, 78);
@@ -1216,7 +1534,7 @@ static int panelOffPolicyTest() {
     gSleepCalls = 0;
     gOnSleepStep = [&](size_t step) {
         if (step == 1 || step == 2) {
-            native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            sheng_cpufreq_note_input(true);
             native_adreno_method_stats[5][0] = native_adreno_method_stats[5][0] + 1;
         }
     };
@@ -2260,8 +2578,7 @@ static int d0HidBoostTest() {
         std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
         std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
         std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
-        std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
-        std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+        gTouchActivity = gOtherHidActivity = 0;
         native_thermal_info[0] = 2;
         native_thermal_info[1] = 1;
         for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 65000;
@@ -2284,8 +2601,8 @@ static int d0HidBoostTest() {
         gOnSleepStep = [&](size_t step) {
             if (step == settleSteps) {
                 preD0 = gDomain[0].votedKHz;
-                if (useKeyboard) native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
-                else native_hid_input_events[6] = native_hid_input_events[6] + 1;
+                if (useKeyboard) sheng_cpufreq_note_input(false);
+                else sheng_cpufreq_note_input(true);
             } else if (step == settleSteps + 2) {
                 clickD0 = gDomain[0].votedKHz;
                 clickD1 = gDomain[1].votedKHz;
@@ -2380,8 +2697,7 @@ static int gameKneePolicyTest() {
         std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
         std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
         std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
-        std::memset((void *)native_hid_input_events, 0, sizeof native_hid_input_events);
-        std::memset((void *)native_keyboard_hid_stats, 0, sizeof native_keyboard_hid_stats);
+        gTouchActivity = gOtherHidActivity = 0;
         native_thermal_info[0] = 2;
         native_thermal_info[1] = 1;
         for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = tempMc;
@@ -2402,7 +2718,7 @@ static int gameKneePolicyTest() {
         gSleepCalls = 0;
         gSleepGated = false;
         gOnSleepStep = withHidClicks ? std::function<void(size_t)>([](size_t) {
-            native_keyboard_hid_stats[1] = native_keyboard_hid_stats[1] + 1;
+            sheng_cpufreq_note_input(false);
         }) : nullptr;
         try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
         gOnSleepStep = nullptr;
@@ -2528,6 +2844,168 @@ static int gameKneePolicyTest() {
     return 0;
 }
 
+// A switch started by the compositor or by a Bluetooth mouse can have no
+// board HID hint. Keep submit times independent of the governor's cadence.
+static int displayWaitTest() {
+    initSm8550Windows();
+    configure(4);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 0;
+    sheng_cpufreq_probe();
+    const auto wait = [&](bool early) {
+        gSleepCalls = gWakeCalls = gClearCalls = 0;
+        gBusySchedule.assign(1, {});
+        const auto start = mach_absolute_time();
+        waitForInput(32, hidActivity(), start, true, gDisplayWaitCount);
+        CHECK(!gWaitingOn && !gHidWaitMask);
+        CHECK(mach_absolute_time() - start == rawForNs(early ? 2000000 : 32000000));
+    };
+    const auto hid = hidActivity();
+    // A hint suppressed in the dark cannot become an early wake just
+    // because an output became active before the waiter finished arming.
+    native_legacy_panel_off = 1;
+    gOnRegister = [] {
+        sheng_cpufreq_note_display_wait();
+        native_legacy_panel_off = 0;
+    };
+    wait(false);
+    CHECK(!gWakeCalls && !gClearCalls);
+    gOnRegister = [] { sheng_cpufreq_note_display_wait(); };
+    wait(true);
+    CHECK(gClearCalls == 1 && !gWakeCalls);
+    gOnRegister = nullptr;
+    gOnBlock = [] {
+        sheng_cpufreq_note_display_wait();
+        sheng_cpufreq_note_display_wait();
+    };
+    wait(true);
+    CHECK(gWakeCalls == 1 && !gClearCalls);
+    native_legacy_panel_off = 1;
+    wait(false);
+    native_external_display_active = 1;
+    wait(true);
+    native_legacy_panel_off = 0;
+    native_external_display_active = 0;
+    sheng_system_sleeping = 1;
+    wait(false);
+    sheng_system_sleeping = 0;
+    sheng_thermal_pressure_level = 1;
+    wait(false);
+    sheng_thermal_pressure_level = 0;
+    sheng_power_mode = SHENG_PM_LOW_POWER;
+    wait(false);
+    sheng_power_mode = SHENG_PM_AUTO;
+    CHECK(hid == hidActivity());
+
+    // Simulate a display fence 3 ms into a quiet desktop wait. A single
+    // batch must not raise the floor. A second batch 5 ms later qualifies.
+    for (unsigned batches : {0u, 1u, 2u}) {
+        gBusySchedule.assign(27, {20,20,20,20,20,20,20,20});
+        gSleepCalls = gWakeCalls = 0;
+        gOnBlock = [&] {
+            if (gSleepCalls == 24) {
+                CHECK(gWaitMs == 32);
+                IOSleep(3);
+                if (batches) gAdrenoSubmitExtra += 4;
+                sheng_cpufreq_note_display_wait();
+            }
+        };
+        gOnSleepStep = [&](size_t step) {
+            if (step == 25) {
+                CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(3000000)));
+                CHECK(!(gSnapshot.flags & 3));
+                if (batches == 2) ++gAdrenoSubmitExtra;
+            }
+            if (step == 26 && batches) CHECK(gSnapshot.intervalNs == nsForRaw(rawForNs(8000000)));
+        };
+        try { governorThread(nullptr, 0); CHECK(false); } catch (const StopSampler &) {}
+        CHECK(gWakeCalls == 1 && hidActivity() == hid);
+        CHECK(gSnapshot.flags == (batches == 2 ? 2u : 0u));
+    }
+    gOnBlock = nullptr;
+    gOnSleepStep = nullptr;
+    cleanup();
+    return 0;
+}
+
+static int desktopTransitionTest() {
+    initSm8550Windows();
+    configure(4, 0, 0, 1, 95, 88);
+    gHostGpuRenderActive.store(false, std::memory_order_relaxed);
+    gHostPrimeRole.store(2u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 0;
+    sheng_cpufreq_probe();
+    struct Result { unsigned samples, firstMs, flags, idleMs; };
+    auto trial = [&](unsigned gapMs, bool multi, unsigned mode, bool dark, unsigned therm, bool external = false) {
+        sheng_power_mode = mode;
+        sheng_thermal_pressure_level = therm;
+        native_legacy_panel_off = dark ? 1u : 0u;
+        native_external_display_active = external ? 1u : 0u;
+        gSleepCalls = 0;
+        const std::array<uint32_t, 8> light = {20,20,20,20,20,20,20,20};
+        // Four concurrent background workers, none crossing the 35% active threshold.
+        const std::array<uint32_t, 8> workers = {80,80,80,270,270,270,270,180};
+        gBusySchedule.assign(34, multi ? workers : light);
+        uint64_t last = mach_absolute_time(), start = 0;
+        bool sent = false;
+        Result result = {};
+        gOnSleepStep = [&](size_t step) {
+            const uint64_t now = mach_absolute_time();
+            if (step == 23) {
+                start = now;
+                // Several submissions for one swap must never qualify on their own.
+                gAdrenoSubmitExtra += 4;
+                result.idleMs = unsigned((nsForRaw(now - last) + 500000ull) / 1000000ull);
+            } else if (step > 23) {
+                const auto elapsed = nsForRaw(now - start);
+                if (elapsed <= 32000000ull) ++result.samples;
+                if (step == 24) CHECK(!(gSnapshot.flags & 3u));
+                if (!sent && gapMs && elapsed + 10 >= uint64_t(gapMs) * 1000000ull) {
+                    ++gAdrenoSubmitExtra;
+                    sent = true;
+                    result.firstMs = unsigned((elapsed + 500000ull) / 1000000ull);
+                }
+            }
+            last = now;
+        };
+        try { governorThread(nullptr, 0); CHECK(false); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+        result.flags = gSnapshot.flags;
+        return result;
+    };
+    const auto quiet = trial(5, false, SHENG_PM_AUTO, false, 0);
+    const auto multi = trial(5, true, SHENG_PM_AUTO, false, 0);
+    std::printf("desktop submit confirmation (ms) quiet=%u multi=%u idle=%u/%u\n",
+                quiet.firstMs, multi.firstMs, quiet.idleMs, multi.idleMs);
+    CHECK(quiet.idleMs == 32 && multi.idleMs == 16);
+    CHECK(quiet.flags == 2 && multi.flags == 2);
+    CHECK(quiet.firstMs == 8 && multi.firstMs == 8);
+    // Include the 8.33/16.67 ms boundaries, and require no regression at the
+    // original 16/32 ms deadlines. A single batch never votes a frame floor.
+    for (unsigned gap : {1u, 8u, 9u, 16u, 17u, 24u, 31u, 32u}) {
+        for (bool busy : {false, true}) {
+            const auto r = trial(gap, busy, SHENG_PM_AUTO, false, 0);
+            CHECK(r.firstMs >= gap && r.firstMs <= ((gap + r.idleMs - 1) / r.idleMs) * r.idleMs);
+            CHECK(r.flags == 2);
+        }
+    }
+    const auto one = trial(0, false, SHENG_PM_AUTO, false, 0);
+    CHECK(!one.flags && one.samples <= 3);
+    const auto panel = trial(5, true, SHENG_PM_AUTO, true, 0);
+    CHECK(panel.firstMs == 200 && !panel.flags);
+    const auto hot = trial(5, false, SHENG_PM_AUTO, false, 3);
+    CHECK(hot.firstMs == hot.idleMs && !hot.flags);
+    const auto low = trial(5, true, SHENG_PM_LOW_POWER, false, 0);
+    CHECK(low.firstMs == low.idleMs);
+    const auto ext = trial(5, false, SHENG_PM_AUTO, true, 0, true);
+    CHECK(ext.firstMs == 8 && ext.flags == 2);
+    native_legacy_panel_off = 0;
+    native_external_display_active = 0;
+    cleanup();
+    return 0;
+}
+
 static int brightIdleL3Test() {
     auto setup = [&](int idleL3Arg) {
         cleanup();
@@ -2562,7 +3040,7 @@ static int brightIdleL3Test() {
     gSleepCalls = 0;
     uint32_t afterTouchL3 = 0;
     gOnSleepStep = [&](size_t step) {
-        if (step == 0) native_hid_input_events[6] = native_hid_input_events[6] + 1;
+        if (step == 0) sheng_cpufreq_note_input(true);
         else if (step == 1) afterTouchL3 = gL3.votedKHz;
     };
     try { governorThread(nullptr, 0); CHECK(false); }
@@ -2843,15 +3321,20 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
     else if (scenario == "power-policy-lpm") result = powerPolicyLpmTest();
+    else if (scenario == "input-wait") result = inputWaitTest();
+    else if (scenario == "display-wait") result = displayWaitTest();
     else if (scenario == "panel-off-policy") result = panelOffPolicyTest();
+    else if (scenario == "panel-window-wake") result = panelWindowWakeTest();
     else if (scenario == "thermal-derating") result = thermalDeratingTest();
     else if (scenario == "sleep-quiesce") result = sleepQuiesceTest();
+    else if (scenario == "sleep-cancel") result = sleepCancelTest();
     else if (scenario == "ack-thermal-policy") result = ackThermalPolicyTest();
     else if (scenario == "e-headroom-policy") result = eHeadroomPolicyTest();
     else if (scenario == "gold-shed-policy") result = goldShedPolicyTest();
     else if (scenario == "desktop-framing-no-choke") result = desktopFramingNoChokeTest();
     else if (scenario == "d0-hid-boost") result = d0HidBoostTest();
     else if (scenario == "game-knee-policy") result = gameKneePolicyTest();
+    else if (scenario == "desktop-transition") result = desktopTransitionTest();
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else if (scenario == "panel-off-park") result = panelOffParkTest();
     else if (scenario == "bright-save-policy") result = brightSavePolicyTest();

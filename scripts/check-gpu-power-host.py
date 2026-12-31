@@ -253,6 +253,18 @@ int main() {
                     str(oob_cpp), '-o', str(oob_exe)], check=True)
     print(subprocess.run([str(oob_exe)], check=True, capture_output=True, text=True).stdout.strip())
 
+    # Use the actual governor, PM callback, wait path and vote code. Mock only
+    # the kernel services, GMU registers and HFI transport on the host.
+    dcvs = probe[probe.index('constexpr uint32_t kGpuMHz['):probe.index('void gpuPerfTick(')]
+    dcvs += extract_fn(probe, 'void gpuDcvsThread(')
+    dcvs += '\n' + extract_fn(probe, 'void startGpuDcvs() {')
+    (t / 'gpu_dcvs_prod.inc').write_text(dcvs + '\n')
+    dcvs_exe = t / 'gpu_dcvs_sleep_host'
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-I', str(PACKAGE), '-I', str(t),
+                    str(PACKAGE / 'tests/gpu_dcvs_sleep_host.cpp'), '-o', str(dcvs_exe)], check=True)
+    subprocess.run([str(dcvs_exe)], check=True, timeout=15)
+
 # Verify GpuPowerProbe.cpp exports sleep quiesce, gates heartbeat MMIO during sleep, computes runtime DCVS config,
 # and wires SM8550 GPU LLCC + DCVS CPUSS cap rollback + IFPC/GMU safety guards in __DATA_CONST,__const.
 required = [
@@ -374,8 +386,8 @@ for needle in ('ifpcFlag(kIfpcFlagWanted)', 'ifpcFlag(kIfpcFlagEnabled)',
                'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u'):
     if needle not in rst_gate_expr:
         raise SystemExit(f'FAIL: gpuRestart() liveGmuBlocksSwReset missing {needle!r}')
-if 'gGpuHfiReady' in rst_gate_expr:
-    raise SystemExit('FAIL: gpuRestart() must not unconditionally block RBBM_SW_RESET_CMD on gGpuHfiReady when gpu-ifpc=0 gpu-acd=0')
+if 'gGpuHfiLock' in rst_gate_expr:
+    raise SystemExit('FAIL: gpuRestart() must not unconditionally block RBBM_SW_RESET_CMD on gGpuHfiLock when gpu-ifpc=0 gpu-acd=0')
 
 print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, and runtime DCVS wiring')
 

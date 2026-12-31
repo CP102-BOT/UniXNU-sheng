@@ -95,8 +95,61 @@ static void publish_suppresses_idle_zeros_and_preserves_tip_up(void)
     CHECK(!had_contacts);
 }
 
+static void resting_irqs(void)
+{
+    // IRQ delivery continues on the shared TLMM line. Only the worker can defer reads.
+    for (unsigned hz = 120; hz <= 240; hz += 120) {
+        const uint64_t second = 1000000;
+        uint64_t until = 0;
+        unsigned reads = 0;
+        for (unsigned i = 0; i < 60 * hz; ++i) {
+            uint64_t now = i * second / hz;
+            if (touch_rest_irq_due(until, now, true)) {
+                ++reads;
+                until = now + 3 * second;
+            }
+            CHECK(touch_rest_irq_due(until, now, false)); // the first open frame bypasses the gate
+        }
+        CHECK(reads == 20);
+    }
+    CHECK(touch_rest_irq_due(0, 0, true));
+    CHECK(!touch_rest_irq_due(500, 499, true));
+    CHECK(touch_rest_irq_due(500, 500, true));
+    CHECK(touch_rest_irq_due(500, 501, true));
+    CHECK(!touch_rest_irq_due(5, UINT64_MAX - 2, true));
+    CHECK(touch_rest_irq_due(UINT64_MAX - 2, 5, true));
+}
+
+static void resting_retry(void)
+{
+    const uint64_t period = 3000000;
+    CHECK(!touch_rest_deadline(100, period, 100, false, false, true));
+    CHECK(!touch_rest_deadline(100, period, 100, true, true, false));
+    CHECK(!touch_rest_deadline(100, period, 100, true, false, false));
+    CHECK(touch_rest_deadline(100, period, 100, true, true, true) == 100 + period);
+    CHECK(touch_rest_deadline(period - 10, period, 0, true, false, true) == period);
+    CHECK(!touch_rest_deadline(period, period, 0, true, false, true));
+    for (unsigned hz = 120; hz <= 240; hz += 120) {
+        unsigned reads = 0;
+        const uint64_t start = UINT64_MAX - 200;
+        uint64_t until = 0;
+        for (unsigned i = 0; i < 3 * hz; ++i) {
+            uint64_t now = start + i * 1000000ull / hz;
+            if (touch_rest_irq_due(until, now, true)) {
+                ++reads;
+                until = touch_rest_deadline(now, period, start, true, false, true);
+            }
+            CHECK(touch_rest_irq_due(until, now, false));
+        }
+        CHECK(reads == 12);
+        CHECK(touch_rest_irq_due(until, start + period, true));
+    }
+}
+
 int main(void)
 {
+    resting_retry();
+    resting_irqs();
     open_passes();
     closing_lifts_once_then_drops();
     opening_passes_and_closing_again_lifts_again();

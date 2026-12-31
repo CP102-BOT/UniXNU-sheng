@@ -211,8 +211,14 @@ static void hidTickleUserActivity(void) {
     }
 }
 #endif
+void sheng_cpufreq_note_input(bool touch) __attribute__((weak_import));
 void native_hid_input_observed(unsigned event,int result) {
-    if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
+    if (event < 8) {
+        native_hid_input_results[event] = result;
+        __atomic_fetch_add(&native_hid_input_events[event], 1u, __ATOMIC_SEQ_CST);
+        if (!result && (event == 4 || event == 5 || event == 6) && sheng_cpufreq_note_input)
+            sheng_cpufreq_note_input(event == 6);
+    }
     if(event==6 && native_touch_report_ring) {
         const uint32_t n=native_touch_report_count;
         native_touch_report_ring[n&65535]=mach_absolute_time();
