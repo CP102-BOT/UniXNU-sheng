@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Exercise the GLINK byte order against an independent HMAC implementation. */
 #include "../ShengChargeAuth.h"
+#ifdef __APPLE__
 #include <CommonCrypto/CommonHMAC.h>
+#else
+#include <openssl/hmac.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +14,12 @@ static void require(int ok, const char *message) {if (!ok) {fprintf(stderr, "%s\
 static uint32_t word(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;}
 static void store(uint8_t *p, uint32_t value) {for (unsigned i=0;i<4;i++) p[i]=(uint8_t)(value>>(8*i));}
 static void hmac(const uint8_t *key, uint32_t n, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
+#ifdef __APPLE__
     CCHmac(kCCHmacAlgSHA256, key, n, message, bytes, digest);
+#else
+    unsigned length = 0;
+    require(HMAC(EVP_sha256(), key, (int)n, message, bytes, digest, &length) && length == 32, "HMAC peer failed");
+#endif
 }
 static void random_bytes(void *out, uint32_t bytes) {
     static uint8_t nonce;
@@ -452,7 +461,70 @@ static void sharkywoa_parity(void) {
         require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
     }
 }
+static void safe_fallback(void) {
+    const ShengChargeCrypto crypto={random_bytes,hmac};
+    ShengChargeAuth a;
+    uint8_t request[52], reply[52] = {0};
+    for (int type=0;type<=12;type++) {
+        if (type>=6 && type<=8) continue;
+        sheng_charge_auth_init(&a,&crypto);
+        sheng_charge_auth_observe(&a,1,type,0);
+        require(!sheng_charge_auth_next(&a,10000,request) && !a.writes && !a.pending,
+                "Non-PD input must stay on firmware charging without authentication writes");
+    }
+    sheng_charge_auth_init(&a,&crypto);
+    sheng_charge_auth_observe(&a,1,6,0);
+    a.state=ChargePdMark; a.result=-74;
+    require(sheng_charge_auth_next(&a,1000,request)==24 && word(request+16)==0x18 && !word(request+20),
+            "Failed authentication published a positive PD verification");
+    sheng_charge_auth_observe(&a,1,1,1001);
+    require(!a.online && a.cancelled && a.pending,"PD downgrade did not retire the outstanding request");
+    sheng_charge_auth_timeout(&a,3001);
+    require(!a.pending && !a.online && !a.adapter_verified,"Retired request revived charger");
+    sheng_charge_auth_observe(&a,1,8,3002);
+    require(sheng_charge_auth_next(&a,4000,request)==24 && word(request+8)==0x50 && word(request+16)==3,
+            "A fresh PD attachment must start by reading gauge status");
+    a.state=ChargeDiagnostics;
+    store(reply,32778);store(reply+4,1);store(reply+8,a.opcode);store(reply+12,a.property);
+    require(!sheng_charge_auth_receive(&a,reply,16,4000) && a.pending,
+            "Truncated diagnostic reply must not restart the diagnostic sweep");
+    sheng_charge_auth_timeout(&a,6000);
+    require(!a.pending && a.diagnostic_cursor==1,"Malformed diagnostic reply stalled the queue");
+}
+/* A matching challenge is provisional until the final firmware acknowledgement. */
+static void verify_commit(void) {
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        ShengChargeAuth a;
+        struct firmware f = {0};
+        uint8_t request[52], reply[52];
+        uint64_t now = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 8, now);
+        for (unsigned guard = 0; guard < 150 && a.state != ChargeDiagnostics; ++guard) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            unsigned rn = answer(&f, request, n, reply);
+            require(!a.adapter_verified, "Adapter reported verified before final firmware acknowledgement");
+            if (a.state == ChargePdMark) {
+                require(word(request+20) == 1, "Authentic adapter never reached the final mark");
+                if (scenario == 1) store(reply+20, 1);
+                if (scenario == 2) {
+                    sheng_charge_auth_timeout(&a, now + 2000);
+                    break;
+                }
+            }
+            require(sheng_charge_auth_receive(&a, reply, rn, now), "Commit reply rejected");
+        }
+        require(a.state == ChargeDiagnostics && a.adapter_verified == (scenario == 0) &&
+                (a.result == 0) == (scenario == 0), "PD verification did not follow final acknowledgement");
+    }
+}
 int main(void) {
+    safe_fallback();
+    verify_commit();
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
