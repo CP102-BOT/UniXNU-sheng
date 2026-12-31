@@ -345,6 +345,7 @@ extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_path[3] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
@@ -379,14 +380,16 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_charger_auth_stats) {
     static const char f_auth[] BDE_DC =
-      "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n";
+      "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x enabled=%d mode=%d usb_real=%d\n";
     static const char f_pd[] BDE_DC =
       "charger-pd: svid=%x pdo2=%x id=%x apdo=%d watts=%d fast=%d quick=%d pps_ptf=%d fg_fast=%d version=%x adapter_mv=%d adapter_temp=%d\n";
     static const char f_pump[] BDE_DC =
       "charger-pumps: ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d\n";
     const volatile int32_t *a = native_charger_auth_stats;
+    const volatile int32_t *path = native_charger_auth_path;
     int n = snprintf(text + at, sizeof text - at, f_auth,
-                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
+                     path ? path[0] : -1, path ? path[1] : -1, path ? path[2] : -1);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
     n = snprintf(text + at, sizeof text - at, f_pd,
                  a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[28], a[29], a[30], a[31]);

@@ -2,6 +2,8 @@
 #include "ShengChargeAuth.h"
 #include <string.h>
 
+/* USB_GET uses a separate property space from the legacy board table. */
+enum {UsbGet = 0x32, UsbRealType = 11};
 enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
       PdVerified = 0x18, FastchgMode = 0x2b, VdmState = 0x1a};
 enum {
@@ -66,7 +68,7 @@ static uint32_t request(ShengChargeAuth *a, uint8_t *out, uint32_t opcode, uint3
     put32(out, Owner); put32(out + 4, 1); put32(out + 8, opcode);
     put32(out + (bytes == 24 ? 16 : 12), property);
     a->pending = 1; a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
-    if (opcode == Get) a->reads++; else a->writes++;
+    if (opcode == Set) a->writes++; else a->reads++;
     return bytes;
 }
 static uint32_t scalar(ShengChargeAuth *a, uint8_t *out, uint32_t opcode, uint32_t property, uint32_t value) {
@@ -107,6 +109,13 @@ static void gauge_done(ShengChargeAuth *a, uint64_t now) {
         a->due_ms = now + FgPostSettleMs;
         return;
     }
+    if (a->gauges_only) {
+        /* Observe the firmware's USB classification after both gauges. No
+         * adapter commands or PD retries on this path, even with a saved PDO. */
+        a->state = ChargeCheckUsbReal;
+        a->due_ms = now + FgPostSettleMs;
+        return;
+    }
     if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && !a->fg1_late_due_ms) {
         a->fg1_late_due_ms = now + Fg1LateRetryDelayMs;
     }
@@ -115,6 +124,13 @@ static void gauge_done(ShengChargeAuth *a, uint64_t now) {
 }
 static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     a->errors++; a->last_result = result;
+    /* With no PD, a missing gauge flag must never trigger a challenge.
+     * Stop on the first error and keep ordinary firmware charging in control. */
+    if (a->gauges_only) {
+        /* An unsupported USB telemetry read cannot undo two valid gauge replies. */
+        diagnostics(a, a->state == ChargeCheckUsbReal ? 0 : result);
+        return;
+    }
     if (a->state >= ChargeGaugeCheck && a->state <= ChargeGaugeMark) {
         if (a->tries < 10) {
             a->retries++; a->state = ChargeGaugeChallenge; a->due_ms = now + FgRetryMs; return;
@@ -154,6 +170,7 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
 }
 void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto) {
     memset(a, 0, sizeof *a);
+    a->usb_real_type = -1;
     if (crypto) {a->crypto = *crypto; a->enabled = crypto->random && crypto->hmac;}
 }
 void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
@@ -169,12 +186,17 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
 }
 void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uint64_t now) {
     const int pd = usb_type == 6 || usb_type == 7 || usb_type == 8;
-    if (!online || (!pd && a->online)) {
-        sheng_charge_auth_reconnect(a, now);
+    const int gauges_only = usb_type == SHENG_CHARGE_HVDCP3_CLASS_B;
+    if (!online || (!pd && !gauges_only)) {
+        if (a->online) sheng_charge_auth_reconnect(a, now);
         return;
     }
-    if (!a->enabled || !pd) return;
+    if (!a->enabled) return;
+    /* The PMIC can change classification without a UCSI generation change.
+     * Retire all old state, including delayed PD retries and pending replies. */
+    if (a->online && a->gauges_only != gauges_only) sheng_charge_auth_reconnect(a, now);
     if (!a->online) {
+        a->gauges_only = (uint8_t)gauges_only;
         a->online = 1; a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
     } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
                a->fg1_late_due_ms > now) {
@@ -217,6 +239,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
         return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
+    case ChargeCheckUsbReal:
+        return scalar(a, out, UsbGet, UsbRealType, 0);
     case ChargeCheckPdVerified:
         a->adapter_matched = a->adapter_verified = 0;
         return scalar(a, out, Get, PdVerified, 0);
@@ -265,7 +289,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         /* PD capability is not proof of an authenticated adapter. */
         return scalar(a, out, Set, PdVerified, a->adapter_matched && !a->result);
     case ChargeDiagnostics:
-        if (a->diagnostic_cursor < ChargeDiagnosticCount)
+        /* The last three values are VDM readbacks. Skip them without PD. */
+        if (a->diagnostic_cursor < (a->gauges_only ? ChargeVdmVersion : ChargeDiagnosticCount))
             return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
         a->state = a->result ? ChargeFailed : ChargeDone;
         a->due_ms = now + 30000;
@@ -299,6 +324,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     const uint32_t value = get32(data + 16);
     switch (a->state) {
     case ChargeGaugeCheck:
+        if (a->gauges_only && value > 1) {failure(a, -61, now); break;}
         if (value == 1) {a->gauge_verified |= 1u << a->slave; gauge_done(a, now);}
         else a->state = ChargeGaugeChallenge;
         break;
@@ -318,6 +344,13 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     case ChargeGaugeMark:
         a->gauge_verified |= 1u << a->slave;
         gauge_done(a, now);
+        break;
+    case ChargeCheckUsbReal:
+        /* Diagnostic only. This firmware's USB property 11 has not yet
+         * been corroborated against a negotiated PD attachment. */
+        if (value > 0xff) {failure(a, -61, now); break;}
+        a->usb_real_type = (int32_t)value;
+        diagnostics(a, 0);
         break;
     case ChargeCheckPdVerified:
         if (value == 1) {

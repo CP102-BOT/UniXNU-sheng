@@ -522,7 +522,120 @@ static void verify_commit(void) {
                 (a.result == 0) == (scenario == 0), "PD verification did not follow final acknowledgement");
     }
 }
+/* HVDCP3 Class B is a high-voltage DCP. Even plausible PD telemetry must
+ * never open the adapter path without a newly classified PD attachment. */
+static void hvdcp_gauges(void) {
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    enum { Normal, AlreadyVerified, BadFlag, NoFlag, Corrupt, RejectedMark,
+           UsbTimeout, UsbError, UsbInvalid, UsbPd, Scenarios };
+    for (unsigned scenario = 0; scenario < Scenarios; ++scenario) {
+        ShengChargeAuth a;
+        struct firmware f = {.gauges = scenario == AlreadyVerified ? 3u : 0u};
+        uint8_t request[52], reply[52];
+        uint64_t now = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 132, now);
+        require(a.gauges_only && a.generation == 1 && a.state == ChargeGaugeCheck,
+                "Class B did not start with a fresh gauge observation");
+        for (unsigned guard = 0; guard < 64 && a.state != ChargeDone && a.state != ChargeFailed; ++guard) {
+            if (now < a.due_ms) now = a.due_ms;
+            sheng_charge_auth_observe(&a, 1, 132, now);
+            require(a.state != ChargeHostRole && !a.host_role_sent, "Class B requested a host swap");
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            unsigned op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            require(guard || (op == 0x50 && prop == 3 && n == 24), "Unexpected initial gauge read");
+            if (op == 0x51) {
+                require((prop == 1 && n == 52) ||
+                        ((prop == 3 || prop == 0xa5) && n == 24 && word(request + 20) == 1),
+                        "Non-gauge write on a Class B charger");
+            } else {
+                require((op == 0x50 && (prop < 0x0d || prop > 0x14)) ||
+                        (op == 0x32 && prop == 11 && n == 24), "Unexpected Class B read");
+            }
+            unsigned rn = answer(&f, request, n, reply);
+            if (a.state == ChargeGaugeCheck && scenario == BadFlag) store(reply + 16, UINT32_MAX);
+            if (a.state == ChargeGaugeDigest && scenario == Corrupt) reply[16] ^= 1;
+            if (a.state == ChargeGaugeMark && scenario == RejectedMark) store(reply + 20, 1);
+            if ((a.state == ChargeGaugeCheck && scenario == NoFlag) ||
+                (op == 0x32 && scenario == UsbTimeout)) {
+                now += 2000;
+                sheng_charge_auth_timeout(&a, now);
+                continue;
+            }
+            if (op == 0x32) {
+                require(a.gauge_verified == 3, "USB cross-check before both gauges completed");
+                store(reply + 16, scenario == UsbInvalid ? UINT32_MAX : scenario == UsbPd ? 8u : 132u);
+                if (scenario == UsbError) store(reply + 20, 1);
+            }
+            require(sheng_charge_auth_receive(&a, reply, rn, now), "Class B response ignored");
+        }
+        const int failed = scenario >= BadFlag && scenario <= RejectedMark;
+        require(a.generation == 1 && a.state == (uint32_t)(failed ? ChargeFailed : ChargeDone) &&
+                !!a.result == failed && a.gauge_verified == (failed ? 0u : 3u),
+                "Class B gauge result did not follow firmware acknowledgements");
+        require(!a.adapter_verified && !a.adapter_matched && !a.host_role_sent && !a.pdo2_reprobe_due_ms &&
+                !a.fg1_late_due_ms && !a.mipps_attempts && !a.pending && !a.retries && !f.vdm,
+                "Class B armed PD work or claimed an adapter");
+        require(a.diagnostic_valid == (1u << ChargeVdmVersion) - 1 &&
+                a.diagnostic[ChargeAdapterSvid] == 0x2717 && a.diagnostic[ChargePdo2] > 0,
+                "Missing passive PD and charge-pump telemetry");
+        const int missing = failed || (scenario >= UsbTimeout && scenario <= UsbInvalid);
+        require(a.usb_real_type == (missing ? -1 : scenario == UsbPd ? 8 : 132), "Invalid USB real type");
+        if (scenario == AlreadyVerified || scenario == NoFlag || scenario == BadFlag)
+            require(!a.writes, "Missing, invalid or positive gauge flag triggered a write");
+        if (scenario == Corrupt) require(a.writes == 1 && !f.gauges, "Bad gauge digest marked authentic");
+        if (scenario == Normal) {
+            require(a.writes == 4 && f.gauges == 3 && a.reads == 20, "Unexpected Class B traffic");
+            printf("PASS Class B simulated peer: gauges=%x adapter=%u read=%u write=%u valid=%x\n",
+                   a.gauge_verified, a.adapter_verified, a.reads, a.writes, a.diagnostic_valid);
+        }
+        unsigned writes = a.writes;
+        sheng_charge_auth_observe(&a, 1, 132, now + 1);
+        require(!sheng_charge_auth_next(&a, now + 29999, request), "Repeated Class B diagnostics too early");
+        require(sheng_charge_auth_next(&a, now + 30000, request) == 24 && word(request + 8) == 0x50 &&
+                word(request + 16) == 0x17 && a.writes == writes && a.generation == 1,
+                "Periodic Class B observation restarted authentication");
+    }
+}
+static void hvdcp_transitions(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    uint8_t request[52], reply[52];
+    struct firmware f = {.gauges = 3};
+    sheng_charge_auth_init(&a, NULL);
+    sheng_charge_auth_observe(&a, 1, 132, 0);
+    require(!a.generation && !sheng_charge_auth_next(&a, 1, request), "Disabled authentication started");
+    for (unsigned from_pd = 0; from_pd <= 1; ++from_pd) {
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, from_pd ? 8 : 132, 0);
+        require(sheng_charge_auth_next(&a, 0, request) == 24, "Initial gauge request missing");
+        unsigned rn = answer(&f, request, 24, reply);
+        sheng_charge_auth_observe(&a, 1, from_pd ? 132 : 8, 1);
+        require(a.cancelled && a.pending && a.generation == 2 && a.gauges_only == from_pd &&
+                !sheng_charge_auth_next(&a, 2, request), "Class change reused an occupied slot");
+        require(sheng_charge_auth_receive(&a, reply, rn, 2) && !a.pending && !a.gauge_verified &&
+                !a.adapter_verified && a.usb_real_type == -1, "Retired reply advanced the new attachment");
+        require(sheng_charge_auth_next(&a, 3, request) == 24 && word(request + 16) == 3,
+                "Class change missed the new gauge probe");
+        sheng_charge_auth_observe(&a, 0, 0, 4);
+        sheng_charge_auth_timeout(&a, 2004);
+        require(!a.online && !a.pending && !a.gauges_only && !sheng_charge_auth_wait_ms(&a, 2005),
+                "Unplug left Class B or PD work armed");
+    }
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_observe(&a, 1, 132, 0);
+    sheng_charge_auth_observe(&a, 1, 8, 1);
+    uint64_t now = 1;
+    complete(&a, &f, &now);
+    require(a.adapter_verified && !a.gauges_only && a.generation == 2, "Late PD did not authenticate");
+    sheng_charge_auth_observe(&a, 1, 132, now + 1);
+    require(!a.adapter_verified && !a.diagnostic_valid && a.gauges_only && a.generation == 3,
+            "Downgrade retained a verified adapter");
+}
 int main(void) {
+    hvdcp_gauges();
+    hvdcp_transitions();
     safe_fallback();
     verify_commit();
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
@@ -531,4 +644,5 @@ int main(void) {
     delayed_svid_and_throttle();
     sharkywoa_parity();
     puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
+    return 0;
 }

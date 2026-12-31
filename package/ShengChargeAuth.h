@@ -7,12 +7,14 @@
  * SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88) and xiaomi-mipps-auth.
  * The firmware owns PD/PPS contracts, charge pumps, current limits and thermal regulation. */
 #define SHENG_CHARGE_REQUEST_BYTES 52u
+/* Xiaomi USB real type. Pass this only for a live high-voltage DCP sink. */
+#define SHENG_CHARGE_HVDCP3_CLASS_B 0x84
 enum {
     ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
     ChargeAdapterId, ChargeVerified, ChargeReverse, ChargeCompensation, ChargePdMark,
     ChargeDiagnostics, ChargeDone, ChargeFailed,
-    ChargeCheckPdVerified, ChargeCheckFastchg
+    ChargeCheckPdVerified, ChargeCheckFastchg, ChargeCheckUsbReal
 };
 enum {
     ChargeAdapterSvid, ChargePdo2, ChargeAdapterIdValue, ChargeApdoMax, ChargePowerMax,
@@ -31,7 +33,8 @@ typedef struct {
     uint32_t generation, reads, writes, errors, timeouts, ignored, retries;
     uint32_t gauge_verified, adapter_verified, diagnostic_valid;
     int32_t diagnostic[ChargeDiagnosticCount];
-    int32_t result, last_result, host_ready;
+    int32_t result, last_result, host_ready, usb_real_type;
+    uint8_t gauges_only; /* HVDCP has no PD contract for a data role swap or VDMs. */
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
     uint8_t host_role_sent, mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
     uint8_t adapter_matched; /* provisional until the final PD mark is acknowledged */
@@ -43,7 +46,8 @@ void sheng_charge_auth_init(ShengChargeAuth *, const ShengChargeCrypto *);
 /* Retire an attachment. An outstanding exchange keeps its queue slot until its
  * reply or timeout, so the reply cannot advance a replacement attachment. */
 void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
-/* Called after a battery refresh. Authentication runs once per PD attachment. */
+/* Called after a battery refresh. Only a PD attachment may run MiPPS.
+ * A qualified HVDCP3 Class B attachment can authenticate the two gauges. */
 void sheng_charge_auth_observe(ShengChargeAuth *, int online, int usb_type, uint64_t now_ms);
 /* All requests share the battery manager's serialized GLINK queue. */
 uint32_t sheng_charge_auth_next(ShengChargeAuth *, uint64_t now_ms, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]);
