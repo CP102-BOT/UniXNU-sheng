@@ -81,6 +81,8 @@ extern "C" {volatile int32_t native_battery_raw[10];}
 // BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
+// Keep the older 32-slot diagnostic ABI intact. Mode 0 idle, 1 gauges only, 2 PD.
+extern "C" {volatile int32_t native_charger_auth_path[3];}
 // Charging thermal controller telemetry (ShengAdc5Gen3.h + ShengChargeThermal.h):
 // [0] flags (bit 0 enabled, 1 adc5 ready, 2 active, 3 fallback, 4 usb_hot; bits 8..9 profile; bits 10..11 jeita;
 //            bits 12..15 applied_level; bits 16..19 adc5 probe code; bits 20..27 adc5 valid_mask),
@@ -207,10 +209,22 @@ class ShengBattery : public IOPMPowerSource {
             return false;  // wait for a complete sample from the new cable
         }
         if (!refreshed) return true;
-        // A wall charger can have no UCSI connection bit. Require live PMIC power,
-        // and separate ordinary charging from the PD-only authentication protocol.
-        const bool online = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] > 0 && !bm.ucsi_source;
-        sheng_charge_auth_observe(&auth, online, sheng_battmgr_port(&bm), chargeNowMs());
+        // A wall charger can have no UCSI connection bit. Never use debounced AC
+        // or a retained battery snapshot as permission to start authentication.
+        const bool online = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] > 0 &&
+                            !bm.ucsi_source && !bm.ucsi_detached;
+        int port = sheng_battmgr_port(&bm);
+        if (port == SHENG_CHARGE_HVDCP3_CLASS_B) {
+            // On sheng the generic USB type can read SDP even on a dedicated
+            // supply. Require the board type, DCP adapter and live high VBUS.
+            const uint64_t required = (1ull << BmRealType) | (1ull << BmUsbAdapter) |
+                                      (1ull << BmUsbType) | (1ull << BmUsbVoltage);
+            if ((bm.valid & required) != required || bm.value[BmRealType] != SHENG_CHARGE_HVDCP3_CLASS_B ||
+                (bm.value[BmUsbType] != 1 && bm.value[BmUsbType] != 2) ||
+                bm.value[BmUsbAdapter] != 2 || bm.value[BmUsbVoltage] < 6500000)
+                port = 0;
+        }
+        sheng_charge_auth_observe(&auth, online, port, chargeNowMs());
         return true;
     }
 
@@ -882,6 +896,9 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[8] = (int32_t)(bm.timeouts | bm.errors << 16);
         native_battery_stats[9] = (int32_t)bm.notifications;
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
+        native_charger_auth_path[0] = auth.enabled;
+        native_charger_auth_path[1] = !auth.online ? 0 : auth.gauges_only ? 1 : 2;
+        native_charger_auth_path[2] = auth.usb_real_type;
         native_charger_auth_stats[0] = (int32_t)auth.state;
         native_charger_auth_stats[1] = (int32_t)auth.generation;
         native_charger_auth_stats[2] = auth.result; native_charger_auth_stats[3] = auth.last_result;
